@@ -1,5 +1,7 @@
 # tempd
 
+[![PyPI](https://img.shields.io/pypi/v/tempd)](https://pypi.org/project/tempd/)
+
 Add `@tempd` to your function to make it temporarily run as a daemon.
 
 ## Usage
