@@ -58,3 +58,8 @@ TEMPD_DISABLE=1 python example.py  # run without the daemon
     batch_size=32     # batch calls; the function takes and returns a list
 )
 ```
+
+## Notes
+
+- Put your main code inside `if __name__ == "__main__":`. The daemon imports your script, so code outside the guard would also run there.
+- Arguments and return values must be picklable.
