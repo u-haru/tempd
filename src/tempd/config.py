@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 WIN = os.name == "nt"
-SERVING = os.environ.get("TEMPD_SERVING") == "1"  # 自分がデーモン側か
+SERVING = os.environ.get("TEMPD_SERVING")  # デーモン側なら、担当しているスクリプトのパス
 DISABLED = os.environ.get("TEMPD_DISABLE") == "1"
 IDLE_ENV = os.environ.get("TEMPD_IDLE")
 IDLE_DEFAULT = 900.0
