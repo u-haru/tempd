@@ -1,0 +1,49 @@
+[project]
+name = "tempd"
+version = "0.1.0"
+description = "Keep heavy Python functions warm in a temporary daemon with one decorator."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "u-haru" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["daemon", "cache", "model", "warm", "batch"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Repository = "https://github.com/u-haru/tempd"
+
+[project.scripts]
+tempd = "tempd.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.7.15,<0.9"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+    "ty>=1.3.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["README.md"]
+force-exclude = true  # ファイルを指定されたとき（エディタなど）も外す
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+# 日本語のコメント・文字列の全角記号は許可する
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.src]
+# examples/ は PEP 723 の単体スクリプト（依存は各ファイルに書いてある）
+exclude = ["examples"]

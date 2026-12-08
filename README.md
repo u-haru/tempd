@@ -1,0 +1,57 @@
+# tempd
+
+Add `@tempd` to your function to make it temporarily run as a daemon.
+
+## Usage
+
+```python
+# example.py
+import functools
+import sys
+from tempd import tempd
+
+@functools.cache
+def model():
+    from transformers import pipeline
+    return pipeline("text-generation", model="google/gemma-4-E2B-it", device_map="auto")
+
+@tempd(idle=300)  # 5 min
+def ask(prompt: str) -> str:
+    out = model()([{"role": "user", "content": prompt}], max_new_tokens=256)
+    return out[0]["generated_text"][-1]["content"]
+
+if __name__ == "__main__":
+    print(ask(sys.argv[1]))
+```
+
+```console
+$ time python example.py "Why is the sky blue?"  # 10.1s
+$ time python example.py "Why is the sky blue?"  #  0.7s
+```
+
+For more examples, see the [examples](examples) directory.
+
+## Commands
+
+```bash
+uv run tempd list                # list all running daemons
+uv run tempd status hello.py
+uv run tempd stop hello.py       # or --all
+TEMPD_DISABLE=1 uv run hello.py  # run without the daemon
+```
+
+## Installation
+
+```bash
+uv add tempd
+```
+
+## Options
+
+```python
+@tempd(
+    idle=300,         # exit after N seconds without calls (default 900)
+    log="tempd.log",  # where the output goes (default: the terminal)
+    batch_size=32     # batch calls; the function takes and returns a list
+)
+```

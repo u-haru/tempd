@@ -1,0 +1,380 @@
+"""The @tempd decorator and the client side that calls the daemon."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing import AuthenticationError
+from multiprocessing.connection import Client
+from pathlib import Path
+from typing import Concatenate, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
+
+from tempd.config import DIR, DISABLED, SERVING, START_TIMEOUT, WIN, authkey, ident, paths
+from tempd.messages import Call, Err, Ok, Stale
+
+P = ParamSpec("P")
+R = TypeVar("R")
+T = TypeVar("T")
+A = TypeVar("A")  # Tempd.map 用: 元の関数の第1引数
+A_contra = TypeVar("A_contra", contravariant=True)
+R_co = TypeVar("R_co", covariant=True)
+Q = ParamSpec("Q")  # Tempd.map 用: 第1引数より後ろ
+
+REGISTRY: dict[str, Spec] = {}  # 関数名 → Spec
+
+
+def _spawn(
+    script: str, tag: str, address: str, out: str | os.PathLike[str] | None
+) -> subprocess.Popen[bytes]:
+    """Start the daemon. Its output goes to the file out, or to the terminal if out is None."""
+    code = (
+        f"import sys; sys.path[:] = {sys.path!r}; "
+        f"from tempd.daemon import serve; serve({script!r}, {tag!r}, {address!r})"
+    )
+    env = dict(os.environ, TEMPD_SERVING="1")
+    flags = 0
+    if WIN:  # コンソールを出さず、親とは別のプロセスグループで動かす
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
+        )
+    with open(out, "ab") if out is not None else contextlib.nullcontext() as f:
+        return subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdin=subprocess.DEVNULL,
+            stdout=f if f is not None else sys.stderr.fileno(),  # 既定は端末
+            stderr=subprocess.STDOUT,
+            cwd=os.path.dirname(script),
+            env=env,
+            close_fds=True,
+            creationflags=flags,
+            start_new_session=not WIN,  # 親(uv run)が終わっても生き残る
+        )
+
+
+def _stderr_is_terminal() -> bool:
+    try:
+        return sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def request(
+    script: str,
+    msg: Call | Literal["status", "stop"],
+    *,
+    autostart: bool = True,
+    log: str | os.PathLike[str] | None = None,
+) -> Ok | Err | None:
+    """Send msg to the daemon and return its reply.
+
+    Returns None if the daemon is not running and autostart is False.
+    log: where a daemon started by this call writes its output. None means the terminal.
+    """
+    tag, address = ident(script)
+    key = authkey(tag)
+    out = log
+    if out is None and not _stderr_is_terminal():
+        # パイプやファイルにつながっているときは既定のログファイルへ
+        # （デーモンがパイプを掴んだままだと、読む側が終わらなくなる）
+        out = paths(tag)[1]
+    spawned_at: float | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    drops = 0
+    while True:
+        try:
+            conn = Client(address, authkey=key)
+        except (FileNotFoundError, ConnectionRefusedError):
+            # FileNotFound: ソケット/パイプが無い  ConnectionRefused: 前のデーモンの残骸
+            if not autostart:
+                return None
+            if proc is None:
+                proc = _spawn(script, tag, address, out)
+                spawned_at = spawned_at or time.monotonic()
+            elif proc.poll() == 0:
+                # ロックが取れずに身を引いた: 前のデーモンがまだ終了処理中（GPU メモリの解放など）。
+                # 終わるまで起動し直す
+                proc = None
+            elif proc.poll() is not None:
+                if out is None:
+                    raise RuntimeError(
+                        "tempd daemon failed to start (see the output above)"
+                    ) from None
+                tail = Path(out).read_text(encoding="utf-8", errors="replace")[-3000:]
+                raise RuntimeError(f"tempd daemon failed to start ({out}):\n{tail}") from None
+            if spawned_at is not None and time.monotonic() - spawned_at > START_TIMEOUT:
+                raise TimeoutError(
+                    f"tempd daemon did not start within {START_TIMEOUT:.0f}s"
+                ) from None
+            time.sleep(0.1)
+            continue
+        except AuthenticationError:
+            raise RuntimeError(
+                f"authentication failed for {address} (delete the .key files in {DIR} and retry)"
+            ) from None
+        try:
+            with conn:
+                conn.send(msg)
+                reply: Ok | Err | Stale = conn.recv()
+        except (EOFError, ConnectionError):
+            # デーモンが入れ替わり中 or 落ちた。無限リトライはしない
+            drops += 1
+            if drops > 3:
+                raise RuntimeError("tempd daemon exited while handling the request") from None
+            proc = spawned_at = None
+            time.sleep(0.3)
+            continue
+        if isinstance(reply, Stale):  # コードが更新された → 古いデーモンは終了していく
+            proc = spawned_at = None
+            time.sleep(0.3)
+            continue
+        return reply
+
+
+def _call(script: str, msg: Call, log: str | os.PathLike[str] | None) -> object:
+    reply = request(script, msg, log=log)
+    if isinstance(reply, Ok):
+        return reply.value
+    if reply is None:  # autostart=True なので来ないはず
+        raise RuntimeError("cannot connect to the tempd daemon")
+    add_note = getattr(reply.exc, "add_note", None)  # Python 3.11+
+    if callable(add_note):
+        add_note("--- traceback in the tempd daemon ---\n" + reply.traceback)
+    raise reply.exc
+
+
+class Spec:
+    """A registered function and its batch settings."""
+
+    def __init__(
+        self,
+        fn: Callable[..., object],
+        batch_size: int | None,
+        max_wait: float,
+        idle: float | None = None,
+    ):
+        self.fn, self.batch_size, self.max_wait = fn, batch_size, max_wait
+        self.idle = idle
+        self.name: str = getattr(fn, "__qualname__", repr(fn))
+
+    def normalize(
+        self, args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> tuple[tuple[object, ...], Mapping[str, object]]:
+        """Fill in default arguments, so f(x) and f(x, opt=<default>) land in the same batch."""
+        try:
+            b = inspect.signature(self.fn).bind(None, *args, **kwargs)
+        except TypeError:
+            return args, kwargs  # 引数が合わない → そのまま実行させてエラーを返す
+        b.apply_defaults()
+        return b.args[1:], b.kwargs
+
+    @property
+    def batched(self) -> bool:
+        return self.batch_size is not None
+
+    def run_batch(
+        self, items: list[object], args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> list[object]:
+        res = self.fn(items, *args, **kwargs)
+        if not isinstance(res, Iterable):
+            raise TypeError(f"{self.name} must return a list (got {type(res).__name__})")
+        out = list(res)
+        if len(out) != len(items):
+            raise ValueError(
+                f"{self.name} returned {len(out)} results for {len(items)} inputs "
+                "(it must return one result per input)"
+            )
+        return out
+
+    # デーモンを使わないとき（TEMPD_DISABLE / デーモン内部からの呼び出し）用
+    def local_call(self, *args: object, **kwargs: object) -> object:
+        if not self.batched:
+            return self.fn(*args, **kwargs)
+        item, *rest = args
+        return self.run_batch([item], tuple(rest), kwargs)[0]
+
+    def local_map(self, items: Iterable[object], *args: object, **kwargs: object) -> list[object]:
+        if not self.batched:
+            return [self.fn(x, *args, **kwargs) for x in items]
+        return self.run_batch(list(items), args, kwargs)
+
+
+_executor: ThreadPoolExecutor | None = None
+_executor_lock = threading.Lock()
+
+
+def _pool() -> ThreadPoolExecutor:
+    """Shared thread pool for submit. TEMPD_INFLIGHT caps the calls in flight at once."""
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            n = int(os.environ.get("TEMPD_INFLIGHT", "64"))
+            _executor = ThreadPoolExecutor(n, thread_name_prefix="tempd")
+        return _executor
+
+
+def _alias_main(script: str) -> None:
+    """Make the script's module names point at __main__ in this process.
+
+    The daemon loads the script under its file name (or __tempd_target__), so values of
+    classes defined in the script come back as e.g. myscript.Point. With the alias they
+    resolve to __main__.Point instead of importing the script a second time.
+    """
+    main = sys.modules["__main__"]
+    for name in (Path(script).stem, "__tempd_target__"):
+        if name.isidentifier():
+            sys.modules.setdefault(name, main)
+
+
+class _Handle:
+    """Common part of a decorated function: calls go through the daemon or run directly."""
+
+    def __init__(self, spec: Spec, log: str | os.PathLike[str] | None) -> None:
+        # 元の関数の名前・docstring を引き継ぐ（help() や IDE で見えるように）
+        for attr in ("__module__", "__name__", "__qualname__", "__doc__"):
+            with contextlib.suppress(AttributeError):
+                setattr(self, attr, getattr(spec.fn, attr))
+        self.__wrapped__ = spec.fn
+        self._spec = spec
+        self._name = spec.name
+        self._log = log
+        # デーモン内部 / TEMPD_DISABLE のときは通信せず直接呼ぶ
+        self._script = None if SERVING or DISABLED else os.path.abspath(inspect.getfile(spec.fn))
+        if self._script is not None and spec.fn.__module__ == "__main__":
+            _alias_main(self._script)
+
+    def _invoke(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
+        if self._script is None:
+            return self._spec.local_call(*args, **kwargs)
+        if self._spec.batched and not args:
+            raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
+        return _call(self._script, Call(self._name, args, kwargs), self._log)
+
+    def _invoke_map(
+        self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> object:
+        if self._script is None:
+            return self._spec.local_map(items, *args, **kwargs)
+        return _call(self._script, Call(self._name, args, kwargs, items=list(items)), self._log)
+
+    def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
+        return _pool().submit(self._invoke, args, kwargs)
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self._name}>"
+
+
+class _FirstArg(Protocol[A_contra, Q, R_co]):
+    """A function whose first argument is A. Lets Tempd.map read that argument's type."""
+
+    def __call__(self, first: A_contra, /, *args: Q.args, **kwargs: Q.kwargs) -> R_co: ...
+
+    def _invoke_map(
+        self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> object: ...
+
+
+class Tempd(_Handle, Generic[P, R]):
+    """A function decorated with @tempd. Call it with the same arguments as the original."""
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        return cast(R, self._invoke(args, kwargs))
+
+    def map(
+        self: _FirstArg[A, Q, R], items: Iterable[A], /, *args: Q.args, **kwargs: Q.kwargs
+    ) -> list[R]:
+        """Call once per item (as the first argument), in one round trip. Keeps input order."""
+        return cast("list[R]", self._invoke_map(items, args, kwargs))
+
+    def submit(self, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+        """Start the call without waiting and return a Future."""
+        return cast("Future[R]", self._submit(args, kwargs))
+
+    async def acall(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Await the call from asyncio."""
+        return cast(R, await asyncio.wrap_future(self._submit(args, kwargs)))
+
+    def local(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Call the function here, without the daemon."""
+        return cast(R, self._spec.local_call(*args, **kwargs))
+
+
+class Batched(_Handle, Generic[T, P, R]):
+    """A function decorated with @tempd(batch_size=...). Single calls are batched in the daemon.
+
+    If the original is (items: list[T], *rest) -> list[R], you call it as (item: T, *rest) -> R.
+    """
+
+    def __call__(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        return cast(R, self._invoke((item, *args), kwargs))
+
+    def map(self, items: Iterable[T], /, *args: P.args, **kwargs: P.kwargs) -> list[R]:
+        """Send many items in one round trip. Results keep input order."""
+        return cast("list[R]", self._invoke_map(items, args, kwargs))
+
+    def submit(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+        """Start the call without waiting and return a Future. Calls in a loop still batch."""
+        return cast("Future[R]", self._submit((item, *args), kwargs))
+
+    async def acall(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Await the call from asyncio."""
+        return cast(R, await asyncio.wrap_future(self._submit((item, *args), kwargs)))
+
+    def local(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Call the function here, without the daemon."""
+        return cast(R, self._spec.local_call(item, *args, **kwargs))
+
+
+@overload
+def tempd(fn: Callable[P, R], /) -> Tempd[P, R]: ...
+@overload
+def tempd(
+    *,
+    batch_size: None = None,
+    max_wait: float = 0.2,
+    idle: float | None = None,
+    log: str | os.PathLike[str] | None = None,
+) -> Callable[[Callable[P, R]], Tempd[P, R]]: ...
+@overload
+def tempd(
+    *,
+    batch_size: int,
+    max_wait: float = 0.2,
+    idle: float | None = None,
+    log: str | os.PathLike[str] | None = None,
+) -> Callable[[Callable[Concatenate[list[T], P], Iterable[R]]], Batched[T, P, R]]: ...
+
+
+def tempd(
+    fn: Callable[..., object] | None = None,
+    /,
+    *,
+    batch_size: int | None = None,
+    max_wait: float = 0.2,
+    idle: float | None = None,
+    log: str | os.PathLike[str] | None = None,
+) -> object:  # 型は上の overload
+    """Run the decorated function in a daemon that stays alive between runs.
+
+    batch_size: enables batch mode. Write the function to take a list as its first argument
+        and return a list of the same length; callers pass one item at a time (or use .map).
+    max_wait: in batch mode, seconds to wait for more calls after the first one arrives.
+    idle: seconds without calls before the daemon exits (0 = never). TEMPD_IDLE overrides it;
+        if a script has several values, the longest one is used.
+    log: where the daemon's output goes (model loading, print in the function, ...).
+        Default is the terminal. Pass a file path to write there, or os.devnull to hide it.
+    """
+
+    def deco(f: Callable[..., object]) -> _Handle:
+        spec = Spec(f, batch_size, max_wait, idle)
+        REGISTRY[spec.name] = spec
+        return Batched(spec, log) if spec.batched else Tempd(spec, log)
+
+    return deco(fn) if fn is not None else deco
