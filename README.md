@@ -31,7 +31,7 @@ $ time python example.py "Why is the sky blue?"  # 10.1s
 $ time python example.py "Why is the sky blue?"  #  0.7s
 ```
 
-For more examples, see the [examples](examples) directory.
+For more examples, see the [examples](https://github.com/u-haru/tempd/tree/develop/examples) directory.
 
 ## Installation
 
