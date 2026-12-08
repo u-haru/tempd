@@ -252,6 +252,44 @@ def test_calls_back_into_a_waiting_daemon_do_not_deadlock(env: Env) -> None:
     assert a == a2 == a3 != b == b2  # A → B → A → B → A
 
 
+def test_calls_back_from_a_users_own_thread_do_not_deadlock(env: Env) -> None:
+    env.script(
+        "qb.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def pong() -> list[int]:
+            import qa
+            return [os.getpid(), qa.me()]
+        """,
+    )
+    s = env.script(
+        "qa.py",
+        """
+        import json, os
+        from concurrent.futures import ThreadPoolExecutor
+        from tempd import tempd
+
+        @tempd
+        def ping() -> list[int]:
+            import qb
+            with ThreadPoolExecutor() as pool:  # 自分で作ったスレッドから B を呼ぶ
+                return [os.getpid(), *pool.submit(qb.pong).result()]
+
+        @tempd
+        def me() -> int:
+            return os.getpid()
+
+        if __name__ == "__main__":
+            print(json.dumps(ping()))
+        """,
+    )
+    a, b, a2 = json.loads(env.out(s))
+    assert a == a2 != b  # A → (thread) → B → A
+
+
 def test_cli_list_status_stop(env: Env) -> None:
     s = env.script("pid.py", PID)
     assert env.cli("list").strip() == "no daemons running"

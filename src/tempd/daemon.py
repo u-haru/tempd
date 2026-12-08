@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
-from tempd.decorator import CHAIN, REGISTRY, Spec
+from tempd.decorator import REGISTRY, Spec, on_route
 from tempd.messages import Call, Err, Ok, Stale
 
 log = logging.getLogger(__name__)
@@ -256,10 +256,10 @@ def serve(script: str, tag: str, address: str) -> None:
                     r.fut.set_result(Stale())
                 go_stale(changed)
             # まとめた呼び出しすべての経路に、自分を足したものを経路にする
-            chain = (*dict.fromkeys(p for r in batch for p in r.chain), script)
-            token = CHAIN.set(chain)
+            chain = [*(p for r in batch for p in r.chain), script]
             try:
-                outs = spec.run_batch([r.item for r in batch], batch[0].args, batch[0].kwargs)
+                with on_route(chain):
+                    outs = spec.run_batch([r.item for r in batch], batch[0].args, batch[0].kwargs)
                 for r, o in zip(batch, outs, strict=True):
                     r.fut.set_result(Ok(o))
             except BaseException as e:
@@ -268,7 +268,6 @@ def serve(script: str, tag: str, address: str) -> None:
                     if not r.fut.done():
                         r.fut.set_result(res)
             finally:
-                CHAIN.reset(token)
                 last_used[0] = time.monotonic()
                 watcher.scan()
 
@@ -278,15 +277,13 @@ def serve(script: str, tag: str, address: str) -> None:
 
     def run_here(spec: Spec, msg: Call, chain: tuple[str, ...]) -> Ok | Err:
         """Run the call in this thread, with chain as the route for calls it makes."""
-        token = CHAIN.set(chain)
         try:
-            if msg.items is None:
-                return Ok(spec.local_call(*msg.args, **msg.kwargs))
-            return Ok(spec.local_map(msg.items, *msg.args, **msg.kwargs))
+            with on_route(chain):
+                if msg.items is None:
+                    return Ok(spec.local_call(*msg.args, **msg.kwargs))
+                return Ok(spec.local_map(msg.items, *msg.args, **msg.kwargs))
         except BaseException as e:
             return Err(e, traceback.format_exc())
-        finally:
-            CHAIN.reset(token)
 
     def execute(msg: Call) -> Ok | Err | Stale:
         spec = REGISTRY[msg.name]

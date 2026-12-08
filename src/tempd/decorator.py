@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-import contextvars
 import inspect
 import os
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client
@@ -31,8 +31,31 @@ Q = ParamSpec("Q")  # Tempd.map 用: 第1引数より後ろ
 
 REGISTRY: dict[str, Spec] = {}  # 関数名 → Spec
 
-# デーモンの中で、今実行している呼び出しが経由してきたデーモン（スクリプトのパス）
-CHAIN: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tempd_chain", default=())
+# デーモンの中で今動いている呼び出しが経由してきたデーモン（スクリプトのパス → 呼び出しの数）。
+# プロセス全体で1つ持つので、関数の中で作ったスレッドから呼んでも経路が途切れない
+_route: collections.Counter[str] = collections.Counter()
+_route_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def on_route(chain: Iterable[str]) -> Generator[None]:
+    """Count chain as the route while the block runs; calls made meanwhile carry it."""
+    paths = set(chain)
+    with _route_lock:
+        _route.update(paths)
+    try:
+        yield
+    finally:
+        with _route_lock:
+            _route.subtract(paths)
+            for p in paths:
+                if _route[p] <= 0:
+                    del _route[p]
+
+
+def route() -> tuple[str, ...]:
+    with _route_lock:
+        return tuple(_route)
 
 
 def _spawn(
@@ -262,19 +285,18 @@ class _Handle:
             return self._spec.local_call(*args, **kwargs)
         if self._spec.batched and not args:
             raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
-        return _call(self._script, Call(self._name, args, kwargs, chain=CHAIN.get()), self._log)
+        return _call(self._script, Call(self._name, args, kwargs, chain=route()), self._log)
 
     def _invoke_map(
         self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
     ) -> object:
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
-        msg = Call(self._name, args, kwargs, items=list(items), chain=CHAIN.get())
+        msg = Call(self._name, args, kwargs, items=list(items), chain=route())
         return _call(self._script, msg, self._log)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
-        # 別スレッドで呼んでも CHAIN を引き継ぐ
-        return _pool().submit(contextvars.copy_context().run, self._invoke, args, kwargs)
+        return _pool().submit(self._invoke, args, kwargs)
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._name}>"
