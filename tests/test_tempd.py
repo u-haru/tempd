@@ -1,0 +1,280 @@
+"""End-to-end tests: each test writes small scripts and runs them as separate processes."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+
+class Env:
+    """Scripts in a temporary folder, run with their own TEMPD_DIR."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.env = dict(os.environ, TEMPD_DIR=str(root / "d"))
+        self.env.pop("TEMPD_DISABLE", None)
+
+    def script(self, name: str, code: str) -> Path:
+        path = self.root / name
+        path.write_text(textwrap.dedent(code))
+        return path
+
+    def run(self, path: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(path), *args],
+            env={**self.env, **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def out(self, path: Path, *args: str, **env: str) -> str:
+        r = self.run(path, *args, **env)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    def cli(self, *args: str) -> str:
+        code = f"from tempd.cli import main; main({list(args)!r})"
+        r = subprocess.run(
+            [sys.executable, "-c", code], env=self.env, capture_output=True, text=True, timeout=60
+        )
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Iterator[Env]:
+    e = Env(tmp_path)
+    yield e
+    e.cli("stop", "--all")
+
+
+PID = """
+    import json, os, sys
+    from tempd import tempd
+
+    @tempd
+    def pid(x: int) -> list[int]:
+        return [os.getpid(), x * 2]
+
+    if __name__ == "__main__":
+        print(json.dumps([os.getpid(), *pid(int(sys.argv[1]))]))
+"""
+
+
+def test_runs_in_a_daemon_that_stays_alive(env: Env) -> None:
+    s = env.script("pid.py", PID)
+    me1, daemon1, out1 = json.loads(env.out(s, "1"))
+    me2, daemon2, out2 = json.loads(env.out(s, "2"))
+    assert (out1, out2) == (2, 4)
+    assert daemon1 == daemon2  # 2回目は同じデーモン
+    assert daemon1 not in (me1, me2)
+
+
+def test_restarts_when_the_script_changes(env: Env) -> None:
+    s = env.script("pid.py", PID)
+    _, before, _ = json.loads(env.out(s, "1"))
+    s.write_text(s.read_text() + "\n# changed\n")
+    _, after, out = json.loads(env.out(s, "1"))
+    assert after != before
+    assert out == 2
+
+
+def test_disable_runs_in_process(env: Env) -> None:
+    s = env.script("pid.py", PID)
+    me, daemon, _ = json.loads(env.out(s, "1", TEMPD_DISABLE="1"))
+    assert me == daemon
+
+
+def test_exception_is_raised_with_the_daemon_traceback(env: Env) -> None:
+    s = env.script(
+        "boom.py",
+        """
+        from tempd import tempd
+
+        @tempd
+        def boom(x: int) -> int:
+            return 1 // x
+
+        if __name__ == "__main__":
+            boom(0)
+        """,
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "ZeroDivisionError" in r.stderr
+    assert "RemoteTraceback" in r.stderr
+    assert "return 1 // x" in r.stderr  # デーモン側の行
+
+
+def test_batch(env: Env) -> None:
+    s = env.script(
+        "batch.py",
+        """
+        import json
+        from tempd import tempd
+
+        @tempd(batch_size=4)
+        def double(xs: list[int], add: int = 0) -> list[int]:
+            return [x * 2 + add for x in xs]
+
+        @tempd(batch_size=4)
+        def sizes(xs: list[int]) -> list[int]:
+            return [len(xs)] * len(xs)
+
+        if __name__ == "__main__":
+            print(json.dumps({
+                "one": double(3),
+                "map": double.map(range(6), add=1),
+                "submit": [f.result() for f in [double.submit(i) for i in range(3)]],
+                "sizes": sizes.map(range(10)),
+            }))
+        """,
+    )
+    assert json.loads(env.out(s)) == {
+        "one": 6,
+        "map": [1, 3, 5, 7, 9, 11],
+        "submit": [0, 2, 4],
+        "sizes": [4, 4, 4, 4, 4, 4, 4, 4, 2, 2],  # batch_size 件ずつまとまる
+    }
+
+
+def test_batch_function_must_return_a_list_of_the_same_length(env: Env) -> None:
+    s = env.script(
+        "bad.py",
+        """
+        from tempd import tempd
+
+        @tempd(batch_size=4)
+        def bad(xs: list[int]) -> list[int]:
+            return [1, 2, 3]
+
+        if __name__ == "__main__":
+            bad.map([1, 2])
+        """,
+    )
+    r = env.run(s)
+    assert "returned 3 results for 2 inputs" in r.stderr
+
+
+def test_classes_from_main_round_trip(env: Env) -> None:
+    s = env.script(
+        "classes.py",
+        """
+        from dataclasses import dataclass
+        from tempd import tempd
+
+        @dataclass
+        class Point:
+            x: int
+            y: int
+
+        @tempd
+        def shift(p: Point, dx: int) -> Point:
+            return Point(p.x + dx, p.y)
+
+        if __name__ == "__main__":
+            q = shift(Point(1, 2), 10)
+            print(q == Point(11, 2), isinstance(q, Point))
+        """,
+    )
+    r = env.run(s)
+    assert r.stdout.split() == ["True", "True"], r.stderr
+
+
+def test_function_from_another_file_runs_in_its_own_daemon(env: Env) -> None:
+    env.script(
+        "helper.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def g() -> int:
+            return os.getpid()
+        """,
+    )
+    s = env.script(
+        "main1.py",
+        """
+        import json, os
+        from tempd import tempd
+        import helper
+
+        @tempd
+        def f() -> list[int]:
+            return [os.getpid(), helper.g()]
+
+        if __name__ == "__main__":
+            print(json.dumps([*f(), helper.g()]))
+        """,
+    )
+    f_pid, g_via_f, g_direct = json.loads(env.out(s))
+    assert g_via_f == g_direct != f_pid
+
+
+def test_calls_back_into_a_waiting_daemon_do_not_deadlock(env: Env) -> None:
+    env.script(
+        "pb.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def pong(n: int) -> list[int]:
+            import pa
+            return [os.getpid(), *(pa.ping(n - 1) if n > 0 else [])]
+        """,
+    )
+    s = env.script(
+        "pa.py",
+        """
+        import json, os
+        from tempd import tempd
+
+        @tempd
+        def ping(n: int) -> list[int]:
+            import pb
+            return [os.getpid(), *(pb.pong(n - 1) if n > 0 else [])]
+
+        if __name__ == "__main__":
+            print(json.dumps(ping(4)))
+        """,
+    )
+    a, b, a2, b2, a3 = json.loads(env.out(s))
+    assert a == a2 == a3 != b == b2  # A → B → A → B → A
+
+
+def test_cli_list_status_stop(env: Env) -> None:
+    s = env.script("pid.py", PID)
+    assert env.cli("list").strip() == "no daemons running"
+    env.out(s, "1")
+    assert str(s) in env.cli("list")
+    assert str(s) in env.cli("status", str(s))
+    assert env.cli("stop", str(s)).startswith("stopped")
+    assert env.cli("status", str(s)).strip() == "not running"
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("@tempd\nasync def f() -> None: ...", "does not support async functions"),
+        ("class C:\n    @tempd\n    def m(self) -> None: ...", "only supports module-level"),
+        (
+            "def outer():\n    @tempd\n    def inner() -> None: ...\nouter()",
+            "only supports module-level",
+        ),
+    ],
+)
+def test_unsupported_functions_fail_at_decoration(env: Env, code: str, message: str) -> None:
+    s = env.script("bad.py", "from tempd import tempd\n" + code + "\n")
+    r = env.run(s)
+    assert r.returncode == 1
+    assert message in r.stderr
