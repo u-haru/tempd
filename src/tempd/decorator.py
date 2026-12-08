@@ -372,6 +372,13 @@ def tempd(
     """
 
     def deco(f: Callable[..., object]) -> _Handle:
+        name = getattr(f, "__qualname__", repr(f))
+        if inspect.iscoroutinefunction(f):
+            raise TypeError(f"@tempd does not support async functions: {name}")
+        if name != getattr(f, "__name__", None):
+            raise TypeError(
+                f"@tempd only supports module-level functions, not methods or nested ones: {name}"
+            )
         spec = Spec(f, batch_size, max_wait, idle)
         script = os.path.abspath(inspect.getfile(f))
         # この場で実行するのは、このデーモンが担当するスクリプトの関数と、TEMPD_DISABLE のとき。
