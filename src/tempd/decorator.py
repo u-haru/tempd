@@ -144,10 +144,14 @@ def _call(script: str, msg: Call, log: str | os.PathLike[str] | None) -> object:
         return reply.value
     if reply is None:  # autostart=True なので来ないはず
         raise RuntimeError("cannot connect to the tempd daemon")
-    add_note = getattr(reply.exc, "add_note", None)  # Python 3.11+
-    if callable(add_note):
-        add_note("--- traceback in the tempd daemon ---\n" + reply.traceback)
-    raise reply.exc
+    raise reply.exc from RemoteTraceback(reply.traceback)
+
+
+class RemoteTraceback(Exception):
+    """The traceback from the daemon, attached as the cause of the re-raised exception."""
+
+    def __str__(self) -> str:
+        return f'\n"""\n{self.args[0]}"""'
 
 
 class Spec:
