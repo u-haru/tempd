@@ -14,6 +14,8 @@ class Call:
     args: tuple[object, ...]
     kwargs: Mapping[str, object]
     items: list[object] | None = None
+    # 経由してきたデーモン（スクリプトのパス）。A → B → A のような循環呼び出しの検出用
+    chain: tuple[str, ...] = ()
 
 
 @dataclass

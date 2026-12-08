@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import os
 import subprocess
@@ -29,6 +30,9 @@ R_co = TypeVar("R_co", covariant=True)
 Q = ParamSpec("Q")  # Tempd.map 用: 第1引数より後ろ
 
 REGISTRY: dict[str, Spec] = {}  # 関数名 → Spec
+
+# デーモンの中で、今実行している呼び出しが経由してきたデーモン（スクリプトのパス）
+CHAIN: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tempd_chain", default=())
 
 
 def _spawn(
@@ -258,17 +262,19 @@ class _Handle:
             return self._spec.local_call(*args, **kwargs)
         if self._spec.batched and not args:
             raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
-        return _call(self._script, Call(self._name, args, kwargs), self._log)
+        return _call(self._script, Call(self._name, args, kwargs, chain=CHAIN.get()), self._log)
 
     def _invoke_map(
         self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
     ) -> object:
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
-        return _call(self._script, Call(self._name, args, kwargs, items=list(items)), self._log)
+        msg = Call(self._name, args, kwargs, items=list(items), chain=CHAIN.get())
+        return _call(self._script, msg, self._log)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
-        return _pool().submit(self._invoke, args, kwargs)
+        # 別スレッドで呼んでも CHAIN を引き継ぐ
+        return _pool().submit(contextvars.copy_context().run, self._invoke, args, kwargs)
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._name}>"
