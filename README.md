@@ -33,19 +33,20 @@ $ time python example.py "Why is the sky blue?"  #  0.7s
 
 For more examples, see the [examples](examples) directory.
 
-## Commands
-
-```bash
-uv run tempd list                # list all running daemons
-uv run tempd status hello.py
-uv run tempd stop hello.py       # or --all
-TEMPD_DISABLE=1 uv run hello.py  # run without the daemon
-```
-
 ## Installation
 
 ```bash
-uv add tempd
+pip install tempd
+# or uv add tempd
+```
+
+## Commands
+
+```bash
+tempd list                         # list all running daemons
+tempd status example.py
+tempd stop example.py              # or --all
+TEMPD_DISABLE=1 python example.py  # run without the daemon
 ```
 
 ## Options
