@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run ty check
       - name: Check whether this version is already released
         id: version
         run: |

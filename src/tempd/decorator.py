@@ -39,7 +39,7 @@ def _spawn(
         f"import sys; sys.path[:] = {sys.path!r}; "
         f"from tempd.daemon import serve; serve({script!r}, {tag!r}, {address!r})"
     )
-    env = dict(os.environ, TEMPD_SERVING="1")
+    env = dict(os.environ, TEMPD_SERVING=script)
     flags = 0
     if WIN:  # コンソールを出さず、親とは別のプロセスグループで動かす
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
@@ -144,10 +144,14 @@ def _call(script: str, msg: Call, log: str | os.PathLike[str] | None) -> object:
         return reply.value
     if reply is None:  # autostart=True なので来ないはず
         raise RuntimeError("cannot connect to the tempd daemon")
-    add_note = getattr(reply.exc, "add_note", None)  # Python 3.11+
-    if callable(add_note):
-        add_note("--- traceback in the tempd daemon ---\n" + reply.traceback)
-    raise reply.exc
+    raise reply.exc from RemoteTraceback(reply.traceback)
+
+
+class RemoteTraceback(Exception):
+    """The traceback from the daemon, attached as the cause of the re-raised exception."""
+
+    def __str__(self) -> str:
+        return f'\n"""\n{self.args[0]}"""'
 
 
 class Spec:
@@ -236,7 +240,7 @@ def _alias_main(script: str) -> None:
 class _Handle:
     """Common part of a decorated function: calls go through the daemon or run directly."""
 
-    def __init__(self, spec: Spec, log: str | os.PathLike[str] | None) -> None:
+    def __init__(self, spec: Spec, script: str | None, log: str | os.PathLike[str] | None) -> None:
         # 元の関数の名前・docstring を引き継ぐ（help() や IDE で見えるように）
         for attr in ("__module__", "__name__", "__qualname__", "__doc__"):
             with contextlib.suppress(AttributeError):
@@ -245,8 +249,7 @@ class _Handle:
         self._spec = spec
         self._name = spec.name
         self._log = log
-        # デーモン内部 / TEMPD_DISABLE のときは通信せず直接呼ぶ
-        self._script = None if SERVING or DISABLED else os.path.abspath(inspect.getfile(spec.fn))
+        self._script = script  # None ならデーモンを通さず、この場で実行する
         if self._script is not None and spec.fn.__module__ == "__main__":
             _alias_main(self._script)
 
@@ -373,8 +376,20 @@ def tempd(
     """
 
     def deco(f: Callable[..., object]) -> _Handle:
+        name = getattr(f, "__qualname__", repr(f))
+        if inspect.iscoroutinefunction(f):
+            raise TypeError(f"@tempd does not support async functions: {name}")
+        if name != getattr(f, "__name__", None):
+            raise TypeError(
+                f"@tempd only supports module-level functions, not methods or nested ones: {name}"
+            )
         spec = Spec(f, batch_size, max_wait, idle)
-        REGISTRY[spec.name] = spec
-        return Batched(spec, log) if spec.batched else Tempd(spec, log)
+        script = os.path.abspath(inspect.getfile(f))
+        # この場で実行するのは、このデーモンが担当するスクリプトの関数と、TEMPD_DISABLE のとき。
+        # 別ファイルの @tempd 関数は、デーモンの中から呼ばれてもそのファイルのデーモンに頼む
+        if DISABLED or script == SERVING:
+            REGISTRY[spec.name] = spec
+            return Batched(spec, None, log) if spec.batched else Tempd(spec, None, log)
+        return Batched(spec, script, log) if spec.batched else Tempd(spec, script, log)
 
     return deco(fn) if fn is not None else deco
