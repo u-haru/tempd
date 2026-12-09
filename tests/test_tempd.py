@@ -301,6 +301,27 @@ def test_cli_list_status_stop(env: Env) -> None:
     assert env.cli("status", str(s)).strip() == "not running"
 
 
+STOP = """
+    import sys
+    from tempd import stop
+    from pid import pid
+
+    if __name__ == "__main__":
+        print(pid.stop() if sys.argv[1] == "method" else stop(pid))
+"""
+
+
+@pytest.mark.parametrize("how", ["method", "function"])
+def test_stop_from_python(env: Env, how: str) -> None:
+    s = env.script("pid.py", PID)
+    stopper = env.script("stopper.py", STOP)
+    env.out(s, "1")
+    assert env.out(stopper, how).strip() == "True"
+    assert env.cli("status", str(s)).strip() == "not running"
+    assert env.out(stopper, how).strip() == "False"  # 止まっていれば何もしない（起動もしない）
+    assert env.cli("status", str(s)).strip() == "not running"
+
+
 RUNS = """
     import os, sys, time
     from pathlib import Path

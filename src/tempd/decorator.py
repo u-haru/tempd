@@ -308,6 +308,14 @@ class _Handle:
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
         return _pool().submit(self._invoke, args, kwargs)
 
+    def stop(self) -> bool:
+        """Stop the daemon of this function's script. Returns False if it was not running.
+
+        The daemon serves every @tempd function in the script, so they all stop together.
+        """
+        script = os.path.abspath(inspect.getfile(self._spec.fn))
+        return request(script, "stop", autostart=False) is not None
+
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._name}>"
 
@@ -431,3 +439,8 @@ def tempd(
         return Batched(spec, script, log) if spec.batched else Tempd(spec, script, log)
 
     return deco(fn) if fn is not None else deco
+
+
+def stop(fn: _Handle) -> bool:
+    """Stop the daemon of fn's script, the same as fn.stop(). False if it was not running."""
+    return fn.stop()

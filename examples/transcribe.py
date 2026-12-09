@@ -14,6 +14,7 @@
     ./transcribe.py *.wav --language ja  # 複数のファイルはまとめて処理する
     ./transcribe.py meeting.mp3 --clean  # 「えー」などの言いよどみを除く
     ./transcribe.py meeting.mp3 --model 2b  # 大きいモデルで、より正確に
+    ./transcribe.py --stop  # 待機中のモデルを止めて、メモリを空ける
 
 言語は14言語（ja, en, zh, ko, fr, de, ...）。指定しなければ自動で判定する。
 4秒より短い音声は、言語を指定したほうが正確になる。
@@ -59,13 +60,18 @@ if __name__ == "__main__":  # required
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("files", nargs="+", help="文字起こしする音声ファイル（WAV、MP3、FLACなど）")
+    parser.add_argument("files", nargs="*", help="文字起こしする音声ファイル（WAV、MP3、FLACなど）")
     parser.add_argument("-l", "--language", help="言語コード。例: ja（既定: 自動判定）")
     parser.add_argument("--clean", action="store_true", help="言いよどみや繰り返しを除く")
     parser.add_argument(
         "-m", "--model", choices=MODELS, default="nano", help="使うモデル（既定: nano）"
     )
+    parser.add_argument("--stop", action="store_true", help="待機中のモデルを止める")
     args = parser.parse_args()
+    if args.stop:
+        parser.exit(message="停止した\n" if transcribe.stop() else "起動していない\n")
+    if not args.files:
+        parser.error("音声ファイルを指定する")
     if missing := [f for f in args.files if not Path(f).is_file()]:
         parser.error(f"ファイルがない: {', '.join(missing)}")
 

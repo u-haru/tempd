@@ -13,6 +13,7 @@
     ./tts.py "こんにちは。" --ref speaker.wav
     ./tts.py "こんにちは。" --play  # ファイルに書かず、PulseAudioで再生する
     ./tts.py "[gentle, reassuring]大丈夫だよ。[pause]<whisper>ここだけの話ね。</whisper>"
+    ./tts.py --stop  # 待機中のモデルを止めて、メモリを空ける
 
 生成の指示（詳しくはAratako/Irodori-TTS-v5-Smallのモデルカード）:
     --voice  誰が話すか。性別・年齢・声の高さ・声質など。日本語でも英語でもよい。
@@ -84,7 +85,7 @@ if __name__ == "__main__":  # required
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("text", help="読み上げる文。タグも書ける")
+    parser.add_argument("text", nargs="?", help="読み上げる文。タグも書ける")
     parser.add_argument(
         "-o", "--output", help="出力するWAV（既定: output.wav、--playのときは書かない）"
     )
@@ -94,7 +95,12 @@ if __name__ == "__main__":  # required
     speaker.add_argument("--ref", help="この話者の声で読む参照音声")
     parser.add_argument("--style", help="話し方の説明。例: 穏やかに、ゆっくりと話す")
     parser.add_argument("--seed", type=int, help="乱数のシード（同じ値なら同じ音声）")
+    parser.add_argument("--stop", action="store_true", help="待機中のモデルを止める")
     args = parser.parse_args()
+    if args.stop:
+        parser.exit(message="停止した\n" if synthesize.stop() else "起動していない\n")
+    if args.text is None:
+        parser.error("読み上げる文を指定する")
 
     # The daemon may run in another directory, so pass an absolute path
     ref = str(Path(args.ref).resolve()) if args.ref else None
