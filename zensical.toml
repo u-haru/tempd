@@ -1,6 +1,6 @@
 [project]
 site_name = "tempd"
-site_url = "https://u-haru.github.io/tempd/"
+site_url = "https://pages.u-haru.com/tempd/"
 site_description = "Keep heavy Python functions warm in a temporary daemon with one decorator."
 repo_url = "https://github.com/u-haru/tempd"
 repo_name = "u-haru/tempd"

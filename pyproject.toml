@@ -16,7 +16,7 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/u-haru/tempd"
-Documentation = "https://u-haru.github.io/tempd/"
+Documentation = "https://pages.u-haru.com/tempd/"
 
 [project.scripts]
 tempd = "tempd.cli:main"
