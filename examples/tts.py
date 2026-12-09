@@ -4,7 +4,6 @@
 # dependencies = ["tempd", "irodori-tts", "soundfile", "pasimple"]
 #
 # [tool.uv.sources]
-# tempd = { path = "..", editable = true }  # use the tempd in this repository
 # irodori-tts = { git = "https://github.com/Aratako/Irodori-TTS" }
 # dacvae = { git = "https://github.com/facebookresearch/dacvae" }  # needed by irodori-tts
 # ///
