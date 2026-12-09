@@ -19,6 +19,15 @@ class Call:
 
 
 @dataclass
+class Started:
+    """Sent by the daemon just before it runs the call; the reply follows.
+
+    If the connection drops after this, the function may have run (or crashed the daemon),
+    so the client must not send the call again.
+    """
+
+
+@dataclass
 class Ok:
     value: object
 

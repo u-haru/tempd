@@ -21,7 +21,7 @@ from typing import Literal, TextIO
 
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
 from tempd.decorator import REGISTRY, Spec, on_route
-from tempd.messages import Call, Err, Ok, Stale
+from tempd.messages import Call, Err, Ok, Stale, Started
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ class _Watcher:
 
 
 class _Req:
-    __slots__ = ("args", "chain", "fut", "item", "key", "kwargs", "t")
+    __slots__ = ("args", "chain", "fut", "item", "key", "kwargs", "started", "t")
 
     def __init__(
         self,
@@ -76,8 +76,10 @@ class _Req:
         args: tuple[object, ...],
         kwargs: Mapping[str, object],
         chain: tuple[str, ...],
+        started: Callable[[], None],
     ) -> None:
         self.item, self.args, self.kwargs, self.chain = item, args, kwargs, chain
+        self.started = started  # 実行を始める直前に呼ぶ（クライアントに Started を送る）
         self.key = pickle.dumps((args, sorted(kwargs.items())))  # 同じ引数同士だけまとめる
         self.t = time.monotonic()
         self.fut: Future[Ok | Err | Stale] = Future()
@@ -98,8 +100,9 @@ class _Batcher:
         args: tuple[object, ...],
         kwargs: Mapping[str, object],
         chain: tuple[str, ...],
+        started: Callable[[], None],
     ) -> Future[Ok | Err | Stale]:
-        r = _Req(item, args, kwargs, chain)
+        r = _Req(item, args, kwargs, chain, started)
         self.q.put(r)
         return r.fut
 
@@ -255,6 +258,8 @@ def serve(script: str, tag: str, address: str) -> None:
                 for r in batch:
                     r.fut.set_result(Stale())
                 go_stale(changed)
+            for r in batch:
+                r.started()
             # まとめた呼び出しすべての経路に、自分を足したものを経路にする
             chain = [*(p for r in batch for p in r.chain), script]
             try:
@@ -285,13 +290,15 @@ def serve(script: str, tag: str, address: str) -> None:
         except BaseException as e:
             return Err(e, traceback.format_exc())
 
-    def execute(msg: Call) -> Ok | Err | Stale:
+    def execute(msg: Call, started: Callable[[], None]) -> Ok | Err | Stale:
+        """Run msg. started() is called just before the function starts running."""
         spec = REGISTRY[msg.name]
         args, kwargs = msg.args, msg.kwargs
 
         if script in msg.chain:
             # 自分が上流で結果待ち（A → B → A）。ロックやバッチを待つとデッドロックするので、
             # その場で実行する（同じプロセス内の再帰呼び出しと同じ）
+            started()
             return run_here(spec, msg, msg.chain)
 
         if spec.batched:
@@ -300,7 +307,8 @@ def serve(script: str, tag: str, address: str) -> None:
             else:
                 items = msg.items
             args, kwargs = spec.normalize(args, kwargs)
-            futs = [batchers[msg.name].submit(x, args, kwargs, msg.chain) for x in items]
+            b = batchers[msg.name]
+            futs = [b.submit(x, args, kwargs, msg.chain, started) for x in items]
             outs = []
             for f in futs:
                 r = f.result()
@@ -311,7 +319,9 @@ def serve(script: str, tag: str, address: str) -> None:
 
         with lock:
             if changed := watcher.changed():
-                return Stale(changed)  # ロックを持ったまま go_stale する
+                # 呼んだ側の handle が go_stale する（ほかのスレッドも同じ変更を見て Stale を返す）
+                return Stale(changed)
+            started()
             try:
                 return run_here(spec, msg, (*msg.chain, script))
             finally:
@@ -330,8 +340,16 @@ def serve(script: str, tag: str, address: str) -> None:
                 if stopping.is_set():
                     conn.send(Stale())
                     return
+                sent = threading.Lock()  # map が複数のバッチに分かれても Started は1回だけ
+
+                def started() -> None:
+                    if sent.acquire(blocking=False):
+                        # 呼んだ側が切断済みでも実行はする（Ctrl+C で止めない、これまでどおり）
+                        with contextlib.suppress(OSError, ValueError):
+                            conn.send(Started())
+
                 try:
-                    result = execute(msg)
+                    result = execute(msg, started)
                 except Exception as e:  # 未登録の関数名など
                     result = Err(e, traceback.format_exc())
                 if isinstance(result, Stale) and result.changed:

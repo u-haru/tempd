@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -298,6 +299,59 @@ def test_cli_list_status_stop(env: Env) -> None:
     assert str(s) in env.cli("status", str(s))
     assert env.cli("stop", str(s)).startswith("stopped")
     assert env.cli("status", str(s)).strip() == "not running"
+
+
+RUNS = """
+    import os, sys, time
+    from pathlib import Path
+    from tempd import tempd
+
+    RUNS = Path(__file__).with_name("runs.txt")
+
+    @tempd
+    def work(how: str) -> None:
+        with RUNS.open("a") as f:
+            f.write("run\\n")
+        if how == "crash":
+            os._exit(1)
+        time.sleep(30)
+
+    @tempd(batch_size=4)
+    def work_batch(items: list[str]) -> list[None]:
+        return [work.local(x) for x in items]
+
+    if __name__ == "__main__":
+        (work_batch if sys.argv[2] == "batch" else work)(sys.argv[1])
+"""
+
+
+@pytest.mark.parametrize("kind", ["single", "batch"])
+def test_a_call_that_crashes_the_daemon_is_not_sent_again(env: Env, kind: str) -> None:
+    s = env.script("runs.py", RUNS)
+    r = env.run(s, "crash", kind)
+    assert r.returncode == 1
+    assert "exited while running the call" in r.stderr
+    assert (env.root / "runs.txt").read_text() == "run\n"
+
+
+def test_stop_during_a_call_does_not_start_it_again(env: Env) -> None:
+    s = env.script("runs.py", RUNS)
+    runs = env.root / "runs.txt"
+    p = subprocess.Popen(
+        [sys.executable, str(s), "sleep", "single"],
+        env=env.env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 30
+    while not runs.exists():
+        assert time.monotonic() < deadline, "the call did not start"
+        time.sleep(0.1)
+    assert env.cli("stop", str(s)).startswith("stopped")
+    _, err = p.communicate(timeout=30)
+    assert p.returncode == 1
+    assert "exited while running the call" in err
+    assert runs.read_text() == "run\n"
 
 
 @pytest.mark.parametrize(

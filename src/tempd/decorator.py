@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Concatenate, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from tempd.config import DIR, DISABLED, SERVING, START_TIMEOUT, WIN, authkey, ident, paths
-from tempd.messages import Call, Err, Ok, Stale
+from tempd.messages import Call, Err, Ok, Stale, Started
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -146,12 +146,22 @@ def request(
             raise RuntimeError(
                 f"authentication failed for {address} (delete the .key files in {DIR} and retry)"
             ) from None
+        started = False
         try:
             with conn:
                 conn.send(msg)
-                reply: Ok | Err | Stale = conn.recv()
+                first: Started | Ok | Err | Stale = conn.recv()
+                started = isinstance(first, Started)
+                reply: Ok | Err | Stale = conn.recv() if isinstance(first, Started) else first
         except (EOFError, ConnectionError):
-            # デーモンが入れ替わり中 or 落ちた。無限リトライはしない
+            if started:
+                # 実行中に落ちた（segfault、OOM killer、tempd stop など）。
+                # 送り直すと同じ処理を最初からやり直すことになるので、ここで諦める
+                where = "see the output above" if out is None else f"see {out}"
+                raise RuntimeError(
+                    f"tempd daemon exited while running the call ({where})"
+                ) from None
+            # 実行前に切れた（デーモンが入れ替わり中 or 終了処理中）。無限リトライはしない
             drops += 1
             if drops > 3:
                 raise RuntimeError("tempd daemon exited while handling the request") from None
