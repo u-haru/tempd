@@ -7,24 +7,27 @@
 # irodori-tts = { git = "https://github.com/Aratako/Irodori-TTS" }
 # dacvae = { git = "https://github.com/facebookresearch/dacvae" }  # needed by irodori-tts
 # ///
-"""Text-to-speech with Irodori-TTS, kept loaded in a daemon between calls.
+"""Irodori-TTSで音声合成する。
 
     ./tts.py "こんにちは。" -o hello.wav
     ./tts.py "こんにちは。" --voice "落ち着いた低めの声の男性" --style "穏やかに"
     ./tts.py "こんにちは。" --ref speaker.wav
-    ./tts.py "こんにちは。" --play  # play through PulseAudio instead of writing a file
+    ./tts.py "こんにちは。" --play  # ファイルに書かず、PulseAudioで再生する
     ./tts.py "[gentle, reassuring]大丈夫だよ。[pause]<whisper>ここだけの話ね。</whisper>"
 
-How to direct the delivery in v5 (details: the Aratako/Irodori-TTS-v5-Small model card):
-    --voice   who speaks: gender, age, pitch, timbre (Japanese or English).
-              Takes the place of --ref: give one of the two, not both.
-    --style   how the whole text is spoken: emotion, pace, volume, intonation.
-    Tags written in the text act from where they are:
-      [calm, matter-of-fact]   delivery from here on: a few English words in lower case
-      [pause] [long pause] [soft inhale] [breathy sigh]   a pause or sound at that point
-      <whisper>...</whisper>   a span; also <soft> <slow> <fast> <forceful> <emphasis> <stress>
-    Emoji no longer control the delivery (they did up to v4). Text with no tags tends to
-    sound flat, so start with a delivery tag such as [calm, measured narration].
+生成の指示（詳しくはAratako/Irodori-TTS-v5-Smallのモデルカード）:
+    --voice  誰が話すか。性別・年齢・声の高さ・声質など。日本語でも英語でもよい。
+             --refの代わりに使うもので、両方は指定できない。
+    --style  文全体をどう話すか。感情・速さ・声の大きさ・抑揚など。
+    text（読み上げる文）に書くタグ。書いた位置から効く:
+      [calm, matter-of-fact]
+          そこから先の話し方。英語の小文字で数語。
+      [pause] [long pause] [soft inhale] [breathy sigh]
+          その位置に入る間や音。
+      <whisper>...</whisper>
+          囲んだ範囲だけ。<soft> <slow> <fast> <forceful> <emphasis> <stress>も同じ
+    タグが無いと平板な読みになりやすいので、
+    [calm, measured narration]のようなタグを先頭に付けるとよい。
 """
 
 import argparse
@@ -79,15 +82,19 @@ def play(wav: bytes) -> None:
 
 
 if __name__ == "__main__":  # required
-    parser = argparse.ArgumentParser()
-    parser.add_argument("text")
-    parser.add_argument("-o", "--output", help="default: output.wav, or none with --play")
-    parser.add_argument("--play", action="store_true", help="play the audio through PulseAudio")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("text", help="読み上げる文。タグも書ける")
+    parser.add_argument(
+        "-o", "--output", help="出力するWAV（既定: output.wav、--playのときは書かない）"
+    )
+    parser.add_argument("--play", action="store_true", help="PulseAudioで再生する")
     speaker = parser.add_mutually_exclusive_group()  # v5 takes the voice from one of them
-    speaker.add_argument("--voice", help="caption of the voice, e.g. 落ち着いた低めの声の男性")
-    speaker.add_argument("--ref", help="reference audio of the speaker to clone")
-    parser.add_argument("--style", help="caption of the delivery, e.g. 穏やかに、ゆっくりと話す")
-    parser.add_argument("--seed", type=int)
+    speaker.add_argument("--voice", help="声の説明。例: 落ち着いた低めの声の男性")
+    speaker.add_argument("--ref", help="この話者の声で読む参照音声")
+    parser.add_argument("--style", help="話し方の説明。例: 穏やかに、ゆっくりと話す")
+    parser.add_argument("--seed", type=int, help="乱数のシード（同じ値なら同じ音声）")
     args = parser.parse_args()
 
     # The daemon may run in another directory, so pass an absolute path
