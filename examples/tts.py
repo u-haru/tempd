@@ -12,6 +12,7 @@
     ./tts.py "こんにちは。" --voice "落ち着いた低めの声の男性" --style "穏やかに"
     ./tts.py "こんにちは。" --ref speaker.wav
     ./tts.py "こんにちは。" --play  # ファイルに書かず、PulseAudioで再生する
+    ./tts.py "おはよう。" "こんにちは。" "こんばんは。"  # まとめて合成し、つなげてoutput.wavに書く
     ./tts.py "[gentle, reassuring]大丈夫だよ。[pause]<whisper>ここだけの話ね。</whisper>"
     ./tts.py --stop  # 待機中のモデルを止めて、メモリを空ける
 
@@ -33,6 +34,7 @@
 import argparse
 import functools
 import io
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from tempd import tempd
@@ -45,38 +47,52 @@ def runtime():
 
     checkpoint = download_hf_checkpoint("Aratako/Irodori-TTS-v5-Small")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    return InferenceRuntime.from_key(RuntimeKey(checkpoint=checkpoint, model_device=device))
+    # codec_device defaults to cpu, so put the codec on the same device as the model
+    key = RuntimeKey(checkpoint=checkpoint, model_device=device, codec_device=device)
+    return InferenceRuntime.from_key(key)
 
 
-@tempd(idle=600)  # exit after 10 min without calls
+# Up to 8 texts per batch (calls with the same voice, style, ref and seed), exit after 10 min
+@tempd(batch_size=8, idle=600)
 def synthesize(
-    text: str,
+    texts: list[str],
     voice: str | None = None,
     style: str | None = None,
     ref: str | None = None,
     seed: int | None = None,
-) -> bytes:
+) -> list[bytes]:
     import soundfile
     from irodori_tts.inference_runtime import SamplingRequest
 
-    request = SamplingRequest(
-        text=text, voice_caption=voice, style_caption=style, ref_wav=ref, seed=seed
-    )
-    result = runtime().synthesize(request)
-    buf = io.BytesIO()
-    soundfile.write(buf, result.audio[0].float().cpu().numpy(), result.sample_rate, format="WAV")
-    return buf.getvalue()
+    requests = [
+        SamplingRequest(text=t, voice_caption=voice, style_caption=style, ref_wav=ref, seed=seed)
+        for t in texts
+    ]
+    wavs = []
+    for result in runtime().synthesize_batch(requests):
+        buf = io.BytesIO()
+        audio = result.audio[0].float().cpu().numpy()
+        soundfile.write(buf, audio, result.sample_rate, format="WAV")
+        wavs.append(buf.getvalue())
+    return wavs
+
+
+def save(futures: list[Future[bytes]], path: str) -> None:
+    """Wait for every clip and write them, joined, into one WAV."""
+    import numpy
+    import soundfile
+
+    clips = [soundfile.read(io.BytesIO(f.result())) for f in futures]
+    soundfile.write(path, numpy.concatenate([data for data, _ in clips]), clips[0][1])
+    print(path, flush=True)
 
 
 def play(wav: bytes) -> None:
     import pasimple
     import soundfile
 
-    data, sample_rate = soundfile.read(io.BytesIO(wav), dtype="int16", always_2d=True)
-    channels = data.shape[1]
-    with pasimple.PaSimple(
-        pasimple.PA_STREAM_PLAYBACK, pasimple.PA_SAMPLE_S16LE, channels, sample_rate
-    ) as pa:
+    data, rate = soundfile.read(io.BytesIO(wav), dtype="int16")  # the model speaks in mono
+    with pasimple.PaSimple(pasimple.PA_STREAM_PLAYBACK, pasimple.PA_SAMPLE_S16LE, 1, rate) as pa:
         pa.write(data.tobytes())
         pa.drain()
 
@@ -85,11 +101,15 @@ if __name__ == "__main__":  # required
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("text", nargs="?", help="読み上げる文。タグも書ける")
+    parser.add_argument("texts", nargs="*", metavar="text", help="読み上げる文。複数でもよい")
     parser.add_argument(
-        "-o", "--output", help="出力するWAV（既定: output.wav、--playのときは書かない）"
+        "-o",
+        "--output",
+        help="書き出すWAV。文が複数ならつなげて書く。--playがないときは省略するとoutput.wav",
     )
-    parser.add_argument("--play", action="store_true", help="PulseAudioで再生する")
+    parser.add_argument(
+        "--play", action="store_true", help="PulseAudioで再生する。-oを付ければファイルにも書く"
+    )
     speaker = parser.add_mutually_exclusive_group()  # v5 takes the voice from one of them
     speaker.add_argument("--voice", help="声の説明。例: 落ち着いた低めの声の男性")
     speaker.add_argument("--ref", help="この話者の声で読む参照音声")
@@ -99,15 +119,19 @@ if __name__ == "__main__":  # required
     args = parser.parse_args()
     if args.stop:
         parser.exit(message="停止した\n" if synthesize.stop() else "起動していない\n")
-    if args.text is None:
+    if not args.texts:
         parser.error("読み上げる文を指定する")
 
     # The daemon may run in another directory, so pass an absolute path
     ref = str(Path(args.ref).resolve()) if args.ref else None
-    wav = synthesize(args.text, args.voice, args.style, ref, args.seed)
+    # Submitted together, the texts are batched; each result arrives with its batch, so the
+    # playback starts early and the file is written in parallel
+    futures = [synthesize.submit(t, args.voice, args.style, ref, args.seed) for t in args.texts]
     output = args.output or (None if args.play else "output.wav")
-    if output:
-        Path(output).write_bytes(wav)
-        print(output)
-    if args.play:
-        play(wav)
+    with ThreadPoolExecutor(1) as pool:
+        saving = pool.submit(save, futures, output) if output else None
+        if args.play:
+            for future in futures:
+                play(future.result())
+    if saving:
+        saving.result()
