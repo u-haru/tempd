@@ -5,7 +5,6 @@
 #
 # [tool.uv.sources]
 # irodori-tts = { git = "https://github.com/Aratako/Irodori-TTS" }
-# dacvae = { git = "https://github.com/facebookresearch/dacvae" }  # needed by irodori-tts
 # ///
 """Irodori-TTSで音声合成する。
 
