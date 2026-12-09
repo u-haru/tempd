@@ -1,6 +1,6 @@
 [project]
 name = "tempd"
-version = "0.1.2"
+version = "0.1.3"
 description = "Keep heavy Python functions warm in a temporary daemon with one decorator."
 readme = "README.md"
 license = "MIT"
