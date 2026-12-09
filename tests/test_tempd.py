@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -252,6 +253,44 @@ def test_calls_back_into_a_waiting_daemon_do_not_deadlock(env: Env) -> None:
     assert a == a2 == a3 != b == b2  # A → B → A → B → A
 
 
+def test_calls_back_from_a_users_own_thread_do_not_deadlock(env: Env) -> None:
+    env.script(
+        "qb.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def pong() -> list[int]:
+            import qa
+            return [os.getpid(), qa.me()]
+        """,
+    )
+    s = env.script(
+        "qa.py",
+        """
+        import json, os
+        from concurrent.futures import ThreadPoolExecutor
+        from tempd import tempd
+
+        @tempd
+        def ping() -> list[int]:
+            import qb
+            with ThreadPoolExecutor() as pool:  # 自分で作ったスレッドから B を呼ぶ
+                return [os.getpid(), *pool.submit(qb.pong).result()]
+
+        @tempd
+        def me() -> int:
+            return os.getpid()
+
+        if __name__ == "__main__":
+            print(json.dumps(ping()))
+        """,
+    )
+    a, b, a2 = json.loads(env.out(s))
+    assert a == a2 != b  # A → (thread) → B → A
+
+
 def test_cli_list_status_stop(env: Env) -> None:
     s = env.script("pid.py", PID)
     assert env.cli("list").strip() == "no daemons running"
@@ -260,6 +299,80 @@ def test_cli_list_status_stop(env: Env) -> None:
     assert str(s) in env.cli("status", str(s))
     assert env.cli("stop", str(s)).startswith("stopped")
     assert env.cli("status", str(s)).strip() == "not running"
+
+
+STOP = """
+    import sys
+    from tempd import stop
+    from pid import pid
+
+    if __name__ == "__main__":
+        print(pid.stop() if sys.argv[1] == "method" else stop(pid))
+"""
+
+
+@pytest.mark.parametrize("how", ["method", "function"])
+def test_stop_from_python(env: Env, how: str) -> None:
+    s = env.script("pid.py", PID)
+    stopper = env.script("stopper.py", STOP)
+    env.out(s, "1")
+    assert env.out(stopper, how).strip() == "True"
+    assert env.cli("status", str(s)).strip() == "not running"
+    assert env.out(stopper, how).strip() == "False"  # 止まっていれば何もしない（起動もしない）
+    assert env.cli("status", str(s)).strip() == "not running"
+
+
+RUNS = """
+    import os, sys, time
+    from pathlib import Path
+    from tempd import tempd
+
+    RUNS = Path(__file__).with_name("runs.txt")
+
+    @tempd
+    def work(how: str) -> None:
+        with RUNS.open("a") as f:
+            f.write("run\\n")
+        if how == "crash":
+            os._exit(1)
+        time.sleep(30)
+
+    @tempd(batch_size=4)
+    def work_batch(items: list[str]) -> list[None]:
+        return [work.local(x) for x in items]
+
+    if __name__ == "__main__":
+        (work_batch if sys.argv[2] == "batch" else work)(sys.argv[1])
+"""
+
+
+@pytest.mark.parametrize("kind", ["single", "batch"])
+def test_a_call_that_crashes_the_daemon_is_not_sent_again(env: Env, kind: str) -> None:
+    s = env.script("runs.py", RUNS)
+    r = env.run(s, "crash", kind)
+    assert r.returncode == 1
+    assert "exited while running the call" in r.stderr
+    assert (env.root / "runs.txt").read_text() == "run\n"
+
+
+def test_stop_during_a_call_does_not_start_it_again(env: Env) -> None:
+    s = env.script("runs.py", RUNS)
+    runs = env.root / "runs.txt"
+    p = subprocess.Popen(
+        [sys.executable, str(s), "sleep", "single"],
+        env=env.env,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 30
+    while not runs.exists():
+        assert time.monotonic() < deadline, "the call did not start"
+        time.sleep(0.1)
+    assert env.cli("stop", str(s)).startswith("stopped")
+    _, err = p.communicate(timeout=30)
+    assert p.returncode == 1
+    assert "exited while running the call" in err
+    assert runs.read_text() == "run\n"
 
 
 @pytest.mark.parametrize(

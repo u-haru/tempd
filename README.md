@@ -1,6 +1,7 @@
 # tempd
 
 [![PyPI](https://img.shields.io/pypi/v/tempd)](https://pypi.org/project/tempd/)
+[![Docs](https://img.shields.io/badge/docs-u--haru.github.io%2Ftempd-blue)](https://u-haru.github.io/tempd/)
 
 Add `@tempd` to your function to make it temporarily run as a daemon.
 
@@ -31,7 +32,7 @@ $ time python example.py "Why is the sky blue?"  # 10.1s
 $ time python example.py "Why is the sky blue?"  #  0.7s
 ```
 
-For more examples, see the [examples](examples) directory.
+For more examples, see the [examples](https://github.com/u-haru/tempd/tree/develop/examples) directory.
 
 ## Installation
 

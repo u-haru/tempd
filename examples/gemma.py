@@ -1,9 +1,7 @@
+#!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["tempd", "transformers>=4.57", "torch", "accelerate"]
-#
-# [tool.uv.sources]
-# tempd = { path = "..", editable = true }  # use the tempd in this repository
 # ///
 import functools
 import sys

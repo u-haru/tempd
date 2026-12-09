@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
-import contextvars
 import inspect
 import os
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Concatenate, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from tempd.config import DIR, DISABLED, SERVING, START_TIMEOUT, WIN, authkey, ident, paths
-from tempd.messages import Call, Err, Ok, Stale
+from tempd.messages import Call, Err, Ok, Stale, Started
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -31,8 +31,31 @@ Q = ParamSpec("Q")  # Tempd.map 用: 第1引数より後ろ
 
 REGISTRY: dict[str, Spec] = {}  # 関数名 → Spec
 
-# デーモンの中で、今実行している呼び出しが経由してきたデーモン（スクリプトのパス）
-CHAIN: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("tempd_chain", default=())
+# デーモンの中で今動いている呼び出しが経由してきたデーモン（スクリプトのパス → 呼び出しの数）。
+# プロセス全体で1つ持つので、関数の中で作ったスレッドから呼んでも経路が途切れない
+_route: collections.Counter[str] = collections.Counter()
+_route_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def on_route(chain: Iterable[str]) -> Generator[None]:
+    """Count chain as the route while the block runs; calls made meanwhile carry it."""
+    paths = set(chain)
+    with _route_lock:
+        _route.update(paths)
+    try:
+        yield
+    finally:
+        with _route_lock:
+            _route.subtract(paths)
+            for p in paths:
+                if _route[p] <= 0:
+                    del _route[p]
+
+
+def route() -> tuple[str, ...]:
+    with _route_lock:
+        return tuple(_route)
 
 
 def _spawn(
@@ -123,12 +146,22 @@ def request(
             raise RuntimeError(
                 f"authentication failed for {address} (delete the .key files in {DIR} and retry)"
             ) from None
+        started = False
         try:
             with conn:
                 conn.send(msg)
-                reply: Ok | Err | Stale = conn.recv()
+                first: Started | Ok | Err | Stale = conn.recv()
+                started = isinstance(first, Started)
+                reply: Ok | Err | Stale = conn.recv() if isinstance(first, Started) else first
         except (EOFError, ConnectionError):
-            # デーモンが入れ替わり中 or 落ちた。無限リトライはしない
+            if started:
+                # 実行中に落ちた（segfault、OOM killer、tempd stop など）。
+                # 送り直すと同じ処理を最初からやり直すことになるので、ここで諦める
+                where = "see the output above" if out is None else f"see {out}"
+                raise RuntimeError(
+                    f"tempd daemon exited while running the call ({where})"
+                ) from None
+            # 実行前に切れた（デーモンが入れ替わり中 or 終了処理中）。無限リトライはしない
             drops += 1
             if drops > 3:
                 raise RuntimeError("tempd daemon exited while handling the request") from None
@@ -262,19 +295,22 @@ class _Handle:
             return self._spec.local_call(*args, **kwargs)
         if self._spec.batched and not args:
             raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
-        return _call(self._script, Call(self._name, args, kwargs, chain=CHAIN.get()), self._log)
+        return _call(self._script, Call(self._name, args, kwargs, chain=route()), self._log)
 
     def _invoke_map(
         self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
     ) -> object:
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
-        msg = Call(self._name, args, kwargs, items=list(items), chain=CHAIN.get())
+        msg = Call(self._name, args, kwargs, items=list(items), chain=route())
         return _call(self._script, msg, self._log)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
-        # 別スレッドで呼んでも CHAIN を引き継ぐ
-        return _pool().submit(contextvars.copy_context().run, self._invoke, args, kwargs)
+        return _pool().submit(self._invoke, args, kwargs)
+
+    def _stop(self) -> bool:
+        script = os.path.abspath(inspect.getfile(self._spec.fn))
+        return request(script, "stop", autostart=False) is not None
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._name}>"
@@ -291,7 +327,15 @@ class _FirstArg(Protocol[A_contra, Q, R_co]):
 
 
 class Tempd(_Handle, Generic[P, R]):
-    """A function decorated with @tempd. Call it with the same arguments as the original."""
+    """A function decorated with `@tempd`.
+
+    Call it with the same arguments as the original. The call goes to the daemon of its
+    script, which is started if it is not running, and the result comes back. An exception
+    raised in the daemon is raised again here, with the daemon's traceback as its cause.
+
+    With `TEMPD_DISABLE=1`, or when called inside its own daemon, it runs the function in
+    this process instead.
+    """
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
         return cast(R, self._invoke(args, kwargs))
@@ -299,46 +343,101 @@ class Tempd(_Handle, Generic[P, R]):
     def map(
         self: _FirstArg[A, Q, R], items: Iterable[A], /, *args: Q.args, **kwargs: Q.kwargs
     ) -> list[R]:
-        """Call once per item (as the first argument), in one round trip. Keeps input order."""
+        """Call once per item, passed as the first argument, in one round trip.
+
+        The daemon runs the calls one after another. Results keep the input order.
+        """
         return cast("list[R]", self._invoke_map(items, args, kwargs))
 
     def submit(self, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
-        """Start the call without waiting and return a Future."""
+        """Start the call without waiting for it and return a `Future`.
+
+        Calls run in a shared thread pool; `TEMPD_INFLIGHT` (default 64) caps how many are
+        in flight at once.
+        """
         return cast("Future[R]", self._submit(args, kwargs))
 
     async def acall(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Await the call from asyncio."""
+        """Await the call from asyncio. It runs in the same thread pool as `submit`."""
         return cast(R, await asyncio.wrap_future(self._submit(args, kwargs)))
 
     def local(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Call the function here, without the daemon."""
+        """Call the function in this process, without the daemon."""
         return cast(R, self._spec.local_call(*args, **kwargs))
+
+    def stop(self) -> bool:
+        """Stop the daemon of this function's script. Does not start one.
+
+        The daemon serves every `@tempd` function in the script, so they all stop.
+
+        Returns:
+            False if the daemon was not running.
+        """
+        return self._stop()
 
 
 class Batched(_Handle, Generic[T, P, R]):
-    """A function decorated with @tempd(batch_size=...). Single calls are batched in the daemon.
+    """A function decorated with `@tempd(batch_size=...)`.
 
-    If the original is (items: list[T], *rest) -> list[R], you call it as (item: T, *rest) -> R.
+    The original takes and returns a list, `(items: list[T], *rest) -> list[R]`; this one is
+    called with a single item, `(item: T, *rest) -> R`. The daemon collects calls that arrive
+    close together and runs them as one batch. Otherwise it behaves like `Tempd`.
+
+    A batch closes when it has `batch_size` items, or `max_wait` seconds after its first item
+    arrived; items that are already waiting by then still join it, up to `batch_size`. Only
+    calls with the same `*rest` arguments share a batch.
+
+    Calls made one after another, each waiting for the previous result, run as batches of
+    one. To fill batches from one program, send the items together:
+
+    ```python
+    labels = classify.map(texts)  # one round trip
+    labels = [f.result() for f in [classify.submit(t) for t in texts]]
+    labels = await asyncio.gather(*(classify.acall(t) for t in texts))
+    ```
+
+    Calls from several processes at the same time are batched together too.
     """
 
     def __call__(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
         return cast(R, self._invoke((item, *args), kwargs))
 
     def map(self, items: Iterable[T], /, *args: P.args, **kwargs: P.kwargs) -> list[R]:
-        """Send many items in one round trip. Results keep input order."""
+        """Send many items in one round trip. Results keep the input order.
+
+        The daemon splits them into batches of up to `batch_size`.
+        """
         return cast("list[R]", self._invoke_map(items, args, kwargs))
 
     def submit(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
-        """Start the call without waiting and return a Future. Calls in a loop still batch."""
+        """Start the call without waiting for it and return a `Future`.
+
+        Submitting in a loop and then collecting the results fills batches, because the calls
+        reach the daemon together.
+        """
         return cast("Future[R]", self._submit((item, *args), kwargs))
 
     async def acall(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Await the call from asyncio."""
+        """Await the call from asyncio.
+
+        Calls awaited together, for example with `asyncio.gather`, are batched together;
+        awaiting them one by one is not.
+        """
         return cast(R, await asyncio.wrap_future(self._submit((item, *args), kwargs)))
 
     def local(self, item: T, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Call the function here, without the daemon."""
+        """Call the function in this process with this one item, without the daemon."""
         return cast(R, self._spec.local_call(item, *args, **kwargs))
+
+    def stop(self) -> bool:
+        """Stop the daemon of this function's script. Does not start one.
+
+        The daemon serves every `@tempd` function in the script, so they all stop.
+
+        Returns:
+            False if the daemon was not running.
+        """
+        return self._stop()
 
 
 @overload
@@ -372,13 +471,26 @@ def tempd(
 ) -> object:  # 型は上の overload
     """Run the decorated function in a daemon that stays alive between runs.
 
-    batch_size: enables batch mode. Write the function to take a list as its first argument
-        and return a list of the same length; callers pass one item at a time (or use .map).
-    max_wait: in batch mode, seconds to wait for more calls after the first one arrives.
-    idle: seconds without calls before the daemon exits (0 = never). TEMPD_IDLE overrides it;
-        if a script has several values, the longest one is used.
-    log: where the daemon's output goes (model loading, print in the function, ...).
-        Default is the terminal. Pass a file path to write there, or os.devnull to hide it.
+    Use it as `@tempd`, or with options as `@tempd(idle=300)`. The function must be defined
+    at module level and must not be async.
+
+    Without `batch_size` you get a `Tempd`, called with the same arguments as the original.
+    With it you get a `Batched`: write the function to take a list as its first argument and
+    return a list of the same length, and callers pass one item at a time.
+
+    Args:
+        fn: The function, when used as `@tempd` without parentheses.
+        batch_size: Enables batch mode, with up to this many items per batch.
+        max_wait: In batch mode, seconds a batch waits for more calls after its first one
+            arrives.
+        idle: Seconds without calls before the daemon exits (0 = never, default 900).
+            `TEMPD_IDLE` overrides it. If a script has several values, the longest is used.
+        log: Where the daemon's output goes (model loading, `print` in the function, ...).
+            Default is the terminal, or a log file under `TEMPD_DIR` when stderr is not a
+            terminal. Pass a file path to write there, or `os.devnull` to hide it.
+
+    Raises:
+        TypeError: The function is async, a method or a nested function.
     """
 
     def deco(f: Callable[..., object]) -> _Handle:
@@ -399,3 +511,15 @@ def tempd(
         return Batched(spec, script, log) if spec.batched else Tempd(spec, script, log)
 
     return deco(fn) if fn is not None else deco
+
+
+def stop(fn: _Handle) -> bool:
+    """Stop the daemon of `fn`'s script, the same as `fn.stop()`. Does not start one.
+
+    Args:
+        fn: A function decorated with `@tempd`.
+
+    Returns:
+        False if the daemon was not running.
+    """
+    return fn._stop()
