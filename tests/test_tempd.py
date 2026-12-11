@@ -391,3 +391,352 @@ def test_unsupported_functions_fail_at_decoration(env: Env, code: str, message: 
     r = env.run(s)
     assert r.returncode == 1
     assert message in r.stderr
+
+
+def test_works_under_other_decorators(env: Env) -> None:
+    # functools.wraps を使うデコレータ（torch.inference_mode など）は別ファイルで定義されている
+    env.script(
+        "wrap.py",
+        """
+        import functools
+
+        def passthrough(f):
+            @functools.wraps(f)
+            def wrapper(*args, **kwargs):
+                return f(*args, **kwargs)
+            return wrapper
+        """,
+    )
+    s = env.script(
+        "wrapped.py",
+        """
+        import functools, json, os
+        from tempd import tempd
+        from wrap import passthrough
+
+        @tempd
+        @passthrough
+        def f(x: int) -> list[int]:
+            return [os.getpid(), x * 2]
+
+        @tempd
+        @functools.cache
+        def g(x: int) -> list[int]:
+            return [os.getpid(), x * 3]
+
+        if __name__ == "__main__":
+            print(json.dumps([os.getpid(), *f(1), *g(1)]))
+        """,
+    )
+    me, f_pid, f_out, g_pid, g_out = json.loads(env.out(s))
+    assert (f_out, g_out) == (2, 3)
+    assert f_pid == g_pid != me
+    assert "wrap.py" not in env.cli("list")  # デコレータのファイル用のデーモンは立たない
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        # 引数の数が合わず、呼んだ側で復元できない
+        """
+        class Bad(Exception):
+            def __init__(self, a, b):
+                super().__init__(f"{a}/{b}")
+        """,
+        # pickle できない属性を持つ
+        """
+        import threading
+        class Bad(Exception):
+            def __init__(self, a, b):
+                super().__init__(f"{a}/{b}")
+                self.lock = threading.Lock()
+        """,
+    ],
+    ids=["unpicklable-args", "unpicklable-attr"],
+)
+def test_exception_that_cannot_be_sent_keeps_its_message_and_traceback(env: Env, exc: str) -> None:
+    s = env.script(
+        "bad_exc.py",
+        textwrap.dedent(exc)
+        + textwrap.dedent(
+            """
+            from tempd import tempd
+
+            @tempd
+            def boom() -> None:
+                raise Bad(1, 2)
+
+            if __name__ == "__main__":
+                boom()
+            """
+        ),
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "RuntimeError: Bad: 1/2" in r.stderr
+    assert "RemoteTraceback" in r.stderr
+    assert "raise Bad(1, 2)" in r.stderr  # デーモン側の元のトレースバック
+
+
+PKG_WORK = """
+    import json, os
+    from dataclasses import dataclass
+    from tempd import tempd
+    from .helper import VALUE
+
+    @dataclass
+    class Result:
+        pid: int
+        value: int
+
+    @tempd
+    def work(x: int) -> Result:
+        return Result(os.getpid(), x + VALUE)
+
+    if __name__ == "__main__":
+        r = work(1)
+        print(json.dumps([os.getpid(), r.pid, r.value, isinstance(r, Result)]))
+"""
+
+
+@pytest.mark.parametrize("how", ["import", "-m"])
+def test_module_in_a_package_with_relative_imports(env: Env, how: str) -> None:
+    (env.root / "pkg").mkdir()
+    env.script("pkg/__init__.py", "")
+    env.script("pkg/helper.py", "VALUE = 41\n")
+    env.script("pkg/work.py", PKG_WORK)
+    if how == "import":
+        s = env.script(
+            "main_pkg.py",
+            """
+            import json, os
+            from pkg.work import Result, work
+
+            if __name__ == "__main__":
+                r = work(1)
+                print(json.dumps([os.getpid(), r.pid, r.value, isinstance(r, Result)]))
+            """,
+        )
+        out = env.out(s)
+    else:
+        r = subprocess.run(
+            [sys.executable, "-m", "pkg.work"],
+            cwd=env.root,
+            env=env.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        out = r.stdout
+    me, daemon, value, same_class = json.loads(out)
+    assert daemon != me
+    assert value == 42
+    assert same_class
+
+
+def test_package_module_restarts_when_a_sibling_module_changes(env: Env) -> None:
+    # pkg/sub/work.py から ..shared を読む: 監視はパッケージ全体が対象
+    (env.root / "pkg" / "sub").mkdir(parents=True)
+    env.script("pkg/__init__.py", "")
+    env.script("pkg/sub/__init__.py", "")
+    env.script("pkg/shared.py", "VALUE = 1\n")
+    env.script(
+        "pkg/sub/work.py",
+        """
+        import os
+        from tempd import tempd
+        from ..shared import VALUE
+
+        @tempd
+        def work() -> list[int]:
+            return [os.getpid(), VALUE]
+        """,
+    )
+    s = env.script(
+        "main_sub.py",
+        """
+        import json
+        from pkg.sub.work import work
+
+        if __name__ == "__main__":
+            print(json.dumps(work()))
+        """,
+    )
+    before, value1 = json.loads(env.out(s))
+    # 長さを変える（同じ秒・同じ長さだと Python が古い .pyc を使う）
+    (env.root / "pkg" / "shared.py").write_text("VALUE = 20\n")
+    after, value2 = json.loads(env.out(s))
+    assert (value1, value2) == (1, 20)
+    assert after != before
+
+
+def test_package_module_imported_from_another_file_fails_clearly(env: Env) -> None:
+    # 呼んだ側が読み込んだ後に sys.path が変わり、デーモンでは別のコピーが読まれる
+    for copy in ("a", "b"):
+        (env.root / copy / "pkg").mkdir(parents=True)
+        env.script(f"{copy}/pkg/__init__.py", "")
+        env.script(
+            f"{copy}/pkg/work.py",
+            """
+            from tempd import tempd
+
+            @tempd
+            def work() -> int:
+                return 1
+            """,
+        )
+    s = env.script(
+        "main_copy.py",
+        """
+        import sys
+        from pathlib import Path
+
+        here = Path(__file__).parent
+        sys.path.insert(0, str(here / "a"))
+        from pkg.work import work
+        sys.path.insert(0, str(here / "b"))
+
+        if __name__ == "__main__":
+            work()
+        """,
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "daemon failed to start" in r.stderr
+    assert str(env.root / "b" / "pkg" / "work.py") in r.stderr
+    assert str(env.root / "a" / "pkg" / "work.py") in r.stderr
+
+
+def test_daemon_that_crashes_during_a_slow_import_reports_its_error(env: Env) -> None:
+    # 呼んだ側はすでに接続して待っている（重いモデルの import など）ところで、デーモンが落ちる
+    s = env.script(
+        "slow_crash.py",
+        """
+        import os, time
+        from tempd import tempd
+
+        if os.environ.get("TEMPD_SERVING"):
+            time.sleep(1.5)
+            raise ValueError("broken at import")
+
+        @tempd
+        def f() -> int:
+            return 1
+
+        if __name__ == "__main__":
+            f()
+        """,
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "daemon failed to start" in r.stderr
+    assert "broken at import" in r.stderr
+
+
+def _run_in(env: Env, cwd: Path, *args: str) -> str:
+    r = subprocess.run(
+        [sys.executable, *args], cwd=cwd, env=env.env, capture_output=True, text=True, timeout=60
+    )
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_package_found_through_a_relative_sys_path_entry(env: Env) -> None:
+    (env.root / "lib" / "pkg").mkdir(parents=True)
+    env.script("lib/pkg/__init__.py", "")
+    env.script("lib/pkg/helper.py", "VALUE = 41\n")
+    env.script("lib/pkg/work.py", PKG_WORK)
+    env.script(
+        "main_rel.py",
+        """
+        import json, os, sys
+        sys.path.insert(0, "lib")  # 相対パス（カレントディレクトリから）
+        from pkg.work import work
+
+        if __name__ == "__main__":
+            r = work(1)
+            print(json.dumps([os.getpid(), r.pid, r.value]))
+        """,
+    )
+    me, daemon, value = json.loads(_run_in(env, env.root, "main_rel.py"))
+    assert daemon != me
+    assert value == 42
+
+
+def test_module_loaded_from_a_file_under_a_dotted_name(env: Env) -> None:
+    # プラグインローダーや pytest の importlib モードのように、import できない名前で読み込む
+    (env.root / "plugins").mkdir()
+    env.script(
+        "plugins/myplugin.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def work(x: int) -> list[int]:
+            return [os.getpid(), x * 2]
+        """,
+    )
+    s = env.script(
+        "loader.py",
+        """
+        import importlib.util, json, os, sys
+        from pathlib import Path
+
+        if __name__ == "__main__":
+            path = Path(__file__).with_name("plugins") / "myplugin.py"
+            spec = importlib.util.spec_from_file_location("plugins_ns.myplugin", path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            print(json.dumps([os.getpid(), *mod.work(1)]))
+        """,
+    )
+    me, daemon, value = json.loads(env.out(s))
+    assert daemon != me
+    assert value == 2
+
+
+def test_values_of_a_module_loaded_under_a_dotted_name_round_trip(env: Env) -> None:
+    # pytest の importlib モードのように、親パッケージは空のモジュールで済ませて、
+    # ファイルを import できない名前で読み込む。そのモジュールのクラスの値も受け渡しできる
+    (env.root / "plugins").mkdir()
+    env.script(
+        "plugins/myplugin.py",
+        """
+        import os
+        from dataclasses import dataclass
+        from tempd import tempd
+
+        @dataclass
+        class Point:
+            x: int
+            pid: int = 0
+
+        @tempd
+        def work(p: Point) -> Point:
+            return Point(p.x * 2, os.getpid())
+        """,
+    )
+    s = env.script(
+        "loader.py",
+        """
+        import importlib.util, json, os, sys, types
+        from pathlib import Path
+
+        if __name__ == "__main__":
+            sys.modules["plugins_ns"] = types.ModuleType("plugins_ns")
+            path = Path(__file__).with_name("plugins") / "myplugin.py"
+            spec = importlib.util.spec_from_file_location("plugins_ns.myplugin", path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            r = mod.work(mod.Point(1))
+            print(json.dumps([os.getpid(), r.pid, r.x, isinstance(r, mod.Point)]))
+        """,
+    )
+    me, daemon, value, same_class = json.loads(env.out(s))
+    assert daemon != me
+    assert value == 2
+    assert same_class

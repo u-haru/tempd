@@ -16,7 +16,9 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Connection, Listener
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from types import ModuleType
 from typing import Literal, TextIO
 
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
@@ -180,7 +182,82 @@ class _Output:
         return getattr(self.stream, name)
 
 
-def serve(script: str, tag: str, address: str) -> None:
+def _import_by_name(module_name: str, script: str) -> ModuleType | None:
+    """Import a module in a package by name, so that relative imports in it work.
+
+    None if that name cannot be imported: the caller loaded the file under a dotted name
+    itself (a plugin loader, pytest's importlib mode, ...). It is then loaded from its file.
+    """
+    try:
+        module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
+    except ModuleNotFoundError as e:
+        # 見つからないのがこのモジュール自身か親パッケージなら、ファイルから読む。
+        # モジュールの中の import が失敗したのなら、そのままエラーにする
+        if e.name and (module_name == e.name or module_name.startswith(e.name + ".")):
+            return None
+        raise
+    # sys.path は呼んだ側と同じなので普通は同じファイルが読まれるが、
+    # 別のコピーが sys.path の先にあれば止める
+    loaded = getattr(module, "__file__", None)
+    if loaded is None or Path(loaded).resolve() != Path(script).resolve():
+        # 別のコピー（インストール済みのものなど）が読まれると、関数が登録されずに
+        # 「未登録の関数」エラーになって分かりにくいので、起動時に止める
+        raise RuntimeError(
+            f"{module_name} was imported from {loaded}, not from {script} "
+            "(another copy of the package comes first on sys.path)"
+        )
+    return module
+
+
+def _add_missing_parents(module_name: str) -> None:
+    """Put empty modules in sys.modules for the parents of module_name that are missing.
+
+    pickle imports a class's module by its full name, which needs the parents too
+    (pytest's importlib mode does the same).
+    """
+    parts = module_name.split(".")
+    for i in range(1, len(parts)):
+        parent = ".".join(parts[:i])
+        sys.modules.setdefault(parent, ModuleType(parent))
+
+
+def _package_root(module_name: str, script: str) -> Path:
+    """The folder of the top-level package of module_name, which contains script."""
+    top = sys.modules.get(module_name.partition(".")[0])
+    target = Path(script).resolve()
+    for p in getattr(top, "__path__", None) or ():  # 名前空間パッケージは複数ありうる
+        root = Path(p).resolve()
+        if target.is_relative_to(root):
+            return root
+    return target.parent
+
+
+def _sendable(result: Ok | Err | Stale) -> Ok | Err | Stale:
+    """Replace an exception the client could not unpickle with a RuntimeError.
+
+    The message and the daemon's traceback are kept, so the cause can still be found.
+    """
+    if not isinstance(result, Err):
+        return result
+    try:  # 送れても、呼んだ側で復元できない例外がある（__init__ の引数が違うなど）
+        ForkingPickler.loads(ForkingPickler.dumps(result.exc))
+    except Exception:
+        exc = result.exc
+        try:
+            text = str(exc)
+        except Exception:
+            text = repr(exc)
+        name = type(exc).__qualname__
+        return Err(RuntimeError(f"{name}: {text}" if text else name), result.traceback)
+    return result
+
+
+def serve(script: str, tag: str, address: str, module_name: str | None = None) -> None:
+    """Serve the @tempd functions of script.
+
+    module_name: the script's module name when it is in a package. It is then imported by
+    that name, so relative imports work; otherwise the script is loaded from its file.
+    """
     key = authkey(tag)
     _, log_path = paths(tag)
     sys.stdout = _Output(sys.stdout, log_path)
@@ -208,17 +285,27 @@ def serve(script: str, tag: str, address: str) -> None:
         os.chmod(address, 0o600)
 
     watcher = _Watcher(script)
-    sys.path.insert(0, os.path.dirname(script))
-    # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。
-    # __main__ にすると if __name__ == "__main__": の中まで動いてしまうので使えない
-    name = Path(script).stem
-    if not name.isidentifier() or name in sys.modules:  # 読み込み済みのモジュールと名前がかぶる
-        name = "__tempd_target__"
-    spec = importlib.util.spec_from_file_location(name, script)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)  # ← ここで @tempd が REGISTRY に登録される
+    if module_name is not None and (module := _import_by_name(module_name, script)) is not None:
+        # 相対 import で読まれる兄弟モジュールも監視するよう、一番上のパッケージから見る
+        watcher.root = _package_root(module_name, script)
+    else:
+        sys.path.insert(0, os.path.dirname(script))
+        # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。
+        # __main__ にすると if __name__ == "__main__": の中まで動いてしまうので使えない
+        if module_name is not None and module_name not in sys.modules:
+            # 呼んだ側がファイルからドット付きの名前で読んだモジュール（プラグインローダーなど）。
+            # そのクラスの値を受け渡しできるよう、呼んだ側と同じ名前で読む
+            name = module_name
+            _add_missing_parents(name)
+        else:
+            name = Path(script).stem
+            if not name.isidentifier() or name in sys.modules:  # 読み込み済みの名前とかぶる
+                name = "__tempd_target__"
+        spec = importlib.util.spec_from_file_location(name, script)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)  # ← ここで @tempd が REGISTRY に登録される
     # 呼び出し側の __main__ で定義されたクラスの値を受け取れるよう、__main__ もこのスクリプトにする
     # （multiprocessing と同じやり方）
     sys.modules["__main__"] = module
@@ -356,9 +443,10 @@ def serve(script: str, tag: str, address: str) -> None:
                     conn.send(Stale())
                     go_stale(result.changed)
                     return
+                result = _sendable(result)
                 try:
                     conn.send(result)
-                except Exception as e:  # 戻り値や例外が pickle できない
+                except Exception as e:  # 戻り値が pickle できない
                     conn.send(
                         Err(RuntimeError(f"cannot send the result: {e!r}"), traceback.format_exc())
                     )
