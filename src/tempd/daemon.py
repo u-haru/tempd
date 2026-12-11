@@ -247,7 +247,8 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
     watcher = _Watcher(script)
     if module_name is not None:
         # パッケージの中のモジュールは、相対 import が動くよう名前で import する
-        # （sys.path は呼んだ側と同じなので、同じファイルが読み込まれる）
+        # sys.path は呼んだ側と同じなので普通は同じファイルが読まれるが、
+        # 別のコピーが sys.path の先にあれば下の確認で止める
         module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
         loaded = getattr(module, "__file__", None)
         if loaded is None or Path(loaded).resolve() != Path(script).resolve():
