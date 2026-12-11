@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import importlib.util
 import logging
 import os
@@ -182,6 +181,17 @@ class _Output:
         return getattr(self.stream, name)
 
 
+def _package_root(module_name: str, script: str) -> Path:
+    """The folder of the top-level package of module_name, which contains script."""
+    top = sys.modules.get(module_name.partition(".")[0])
+    target = Path(script).resolve()
+    for p in getattr(top, "__path__", None) or ():  # 名前空間パッケージは複数ありうる
+        root = Path(p).resolve()
+        if target.is_relative_to(root):
+            return root
+    return target.parent
+
+
 def _sendable(result: Ok | Err | Stale) -> Ok | Err | Stale:
     """Replace an exception the client could not unpickle with a RuntimeError.
 
@@ -239,6 +249,16 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         # パッケージの中のモジュールは、相対 import が動くよう名前で import する
         # （sys.path は呼んだ側と同じなので、同じファイルが読み込まれる）
         module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
+        loaded = getattr(module, "__file__", None)
+        if loaded is None or Path(loaded).resolve() != Path(script).resolve():
+            # 別のコピー（インストール済みのものなど）が読まれると、関数が登録されずに
+            # 「未登録の関数」エラーになって分かりにくいので、起動時に止める
+            raise RuntimeError(
+                f"{module_name} was imported from {loaded}, not from {script} "
+                "(another copy of the package comes first on sys.path)"
+            )
+        # 相対 import で読まれる兄弟モジュールも監視するよう、一番上のパッケージから見る
+        watcher.root = _package_root(module_name, script)
     else:
         sys.path.insert(0, os.path.dirname(script))
         # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。

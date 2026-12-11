@@ -323,7 +323,7 @@ class _Handle:
         self._name = spec.name
         self._log = log
         self._script = script  # None ならデーモンを通さず、この場で実行する
-        self._module = _package_module(spec.fn)
+        self._module = _package_module(spec.fn) if script is not None else None
         if self._script is not None and spec.fn.__module__ == "__main__":
             _alias_main(self._script)
 

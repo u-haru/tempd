@@ -533,3 +533,76 @@ def test_module_in_a_package_with_relative_imports(env: Env, how: str) -> None:
     assert daemon != me
     assert value == 42
     assert same_class
+
+
+def test_package_module_restarts_when_a_sibling_module_changes(env: Env) -> None:
+    # pkg/sub/work.py から ..shared を読む: 監視はパッケージ全体が対象
+    (env.root / "pkg" / "sub").mkdir(parents=True)
+    env.script("pkg/__init__.py", "")
+    env.script("pkg/sub/__init__.py", "")
+    env.script("pkg/shared.py", "VALUE = 1\n")
+    env.script(
+        "pkg/sub/work.py",
+        """
+        import os
+        from tempd import tempd
+        from ..shared import VALUE
+
+        @tempd
+        def work() -> list[int]:
+            return [os.getpid(), VALUE]
+        """,
+    )
+    s = env.script(
+        "main_sub.py",
+        """
+        import json
+        from pkg.sub.work import work
+
+        if __name__ == "__main__":
+            print(json.dumps(work()))
+        """,
+    )
+    before, value1 = json.loads(env.out(s))
+    # 長さを変える（同じ秒・同じ長さだと Python が古い .pyc を使う）
+    (env.root / "pkg" / "shared.py").write_text("VALUE = 20\n")
+    after, value2 = json.loads(env.out(s))
+    assert (value1, value2) == (1, 20)
+    assert after != before
+
+
+def test_package_module_imported_from_another_file_fails_clearly(env: Env) -> None:
+    # 呼んだ側が読み込んだ後に sys.path が変わり、デーモンでは別のコピーが読まれる
+    for copy in ("a", "b"):
+        (env.root / copy / "pkg").mkdir(parents=True)
+        env.script(f"{copy}/pkg/__init__.py", "")
+        env.script(
+            f"{copy}/pkg/work.py",
+            """
+            from tempd import tempd
+
+            @tempd
+            def work() -> int:
+                return 1
+            """,
+        )
+    s = env.script(
+        "main_copy.py",
+        """
+        import sys
+        from pathlib import Path
+
+        here = Path(__file__).parent
+        sys.path.insert(0, str(here / "a"))
+        from pkg.work import work
+        sys.path.insert(0, str(here / "b"))
+
+        if __name__ == "__main__":
+            work()
+        """,
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "daemon failed to start" in r.stderr
+    assert str(env.root / "b" / "pkg" / "work.py") in r.stderr
+    assert str(env.root / "a" / "pkg" / "work.py") in r.stderr
