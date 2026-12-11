@@ -391,3 +391,145 @@ def test_unsupported_functions_fail_at_decoration(env: Env, code: str, message: 
     r = env.run(s)
     assert r.returncode == 1
     assert message in r.stderr
+
+
+def test_works_under_other_decorators(env: Env) -> None:
+    # functools.wraps を使うデコレータ（torch.inference_mode など）は別ファイルで定義されている
+    env.script(
+        "wrap.py",
+        """
+        import functools
+
+        def passthrough(f):
+            @functools.wraps(f)
+            def wrapper(*args, **kwargs):
+                return f(*args, **kwargs)
+            return wrapper
+        """,
+    )
+    s = env.script(
+        "wrapped.py",
+        """
+        import functools, json, os
+        from tempd import tempd
+        from wrap import passthrough
+
+        @tempd
+        @passthrough
+        def f(x: int) -> list[int]:
+            return [os.getpid(), x * 2]
+
+        @tempd
+        @functools.cache
+        def g(x: int) -> list[int]:
+            return [os.getpid(), x * 3]
+
+        if __name__ == "__main__":
+            print(json.dumps([os.getpid(), *f(1), *g(1)]))
+        """,
+    )
+    me, f_pid, f_out, g_pid, g_out = json.loads(env.out(s))
+    assert (f_out, g_out) == (2, 3)
+    assert f_pid == g_pid != me
+    assert "wrap.py" not in env.cli("list")  # デコレータのファイル用のデーモンは立たない
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        # 引数の数が合わず、呼んだ側で復元できない
+        """
+        class Bad(Exception):
+            def __init__(self, a, b):
+                super().__init__(f"{a}/{b}")
+        """,
+        # pickle できない属性を持つ
+        """
+        import threading
+        class Bad(Exception):
+            def __init__(self, a, b):
+                super().__init__(f"{a}/{b}")
+                self.lock = threading.Lock()
+        """,
+    ],
+    ids=["unpicklable-args", "unpicklable-attr"],
+)
+def test_exception_that_cannot_be_sent_keeps_its_message_and_traceback(env: Env, exc: str) -> None:
+    s = env.script(
+        "bad_exc.py",
+        textwrap.dedent(exc)
+        + textwrap.dedent(
+            """
+            from tempd import tempd
+
+            @tempd
+            def boom() -> None:
+                raise Bad(1, 2)
+
+            if __name__ == "__main__":
+                boom()
+            """
+        ),
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "RuntimeError: Bad: 1/2" in r.stderr
+    assert "RemoteTraceback" in r.stderr
+    assert "raise Bad(1, 2)" in r.stderr  # デーモン側の元のトレースバック
+
+
+PKG_WORK = """
+    import json, os
+    from dataclasses import dataclass
+    from tempd import tempd
+    from .helper import VALUE
+
+    @dataclass
+    class Result:
+        pid: int
+        value: int
+
+    @tempd
+    def work(x: int) -> Result:
+        return Result(os.getpid(), x + VALUE)
+
+    if __name__ == "__main__":
+        r = work(1)
+        print(json.dumps([os.getpid(), r.pid, r.value, isinstance(r, Result)]))
+"""
+
+
+@pytest.mark.parametrize("how", ["import", "-m"])
+def test_module_in_a_package_with_relative_imports(env: Env, how: str) -> None:
+    (env.root / "pkg").mkdir()
+    env.script("pkg/__init__.py", "")
+    env.script("pkg/helper.py", "VALUE = 41\n")
+    env.script("pkg/work.py", PKG_WORK)
+    if how == "import":
+        s = env.script(
+            "main_pkg.py",
+            """
+            import json, os
+            from pkg.work import Result, work
+
+            if __name__ == "__main__":
+                r = work(1)
+                print(json.dumps([os.getpid(), r.pid, r.value, isinstance(r, Result)]))
+            """,
+        )
+        out = env.out(s)
+    else:
+        r = subprocess.run(
+            [sys.executable, "-m", "pkg.work"],
+            cwd=env.root,
+            env=env.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        out = r.stdout
+    me, daemon, value, same_class = json.loads(out)
+    assert daemon != me
+    assert value == 42
+    assert same_class

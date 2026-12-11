@@ -59,12 +59,21 @@ def route() -> tuple[str, ...]:
 
 
 def _spawn(
-    script: str, tag: str, address: str, out: str | os.PathLike[str] | None
+    script: str,
+    tag: str,
+    address: str,
+    out: str | os.PathLike[str] | None,
+    module: str | None = None,
 ) -> subprocess.Popen[bytes]:
-    """Start the daemon. Its output goes to the file out, or to the terminal if out is None."""
+    """Start the daemon. Its output goes to the file out, or to the terminal if out is None.
+
+    module: the script's module name when it is in a package (see _package_module).
+    """
+    # sys.path の "" は呼んだ側のカレントディレクトリ（デーモンは別のディレクトリで動く）
+    path = [p or os.getcwd() for p in sys.path]
     code = (
-        f"import sys; sys.path[:] = {sys.path!r}; "
-        f"from tempd.daemon import serve; serve({script!r}, {tag!r}, {address!r})"
+        f"import sys; sys.path[:] = {path!r}; "
+        f"from tempd.daemon import serve; serve({script!r}, {tag!r}, {address!r}, {module!r})"
     )
     env = dict(os.environ, TEMPD_SERVING=script)
     flags = 0
@@ -99,11 +108,13 @@ def request(
     *,
     autostart: bool = True,
     log: str | os.PathLike[str] | None = None,
+    module: str | None = None,
 ) -> Ok | Err | None:
     """Send msg to the daemon and return its reply.
 
     Returns None if the daemon is not running and autostart is False.
     log: where a daemon started by this call writes its output. None means the terminal.
+    module: passed to a daemon started by this call (see _spawn).
     """
     tag, address = ident(script)
     key = authkey(tag)
@@ -123,7 +134,7 @@ def request(
             if not autostart:
                 return None
             if proc is None:
-                proc = _spawn(script, tag, address, out)
+                proc = _spawn(script, tag, address, out, module)
                 spawned_at = spawned_at or time.monotonic()
             elif proc.poll() == 0:
                 # ロックが取れずに身を引いた: 前のデーモンがまだ終了処理中（GPU メモリの解放など）。
@@ -175,8 +186,8 @@ def request(
         return reply
 
 
-def _call(script: str, msg: Call, log: str | os.PathLike[str] | None) -> object:
-    reply = request(script, msg, log=log)
+def _call(script: str, msg: Call, log: str | os.PathLike[str] | None, module: str | None) -> object:
+    reply = request(script, msg, log=log, module=module)
     if isinstance(reply, Ok):
         return reply.value
     if reply is None:  # autostart=True なので来ないはず
@@ -261,6 +272,26 @@ def _pool() -> ThreadPoolExecutor:
         return _executor
 
 
+def _source(fn: Callable[..., object]) -> str:
+    """The file that defines fn, looking through decorators such as functools.wraps."""
+    # 別ファイルのデコレータ（torch.inference_mode など）で包まれていると、
+    # 包んだ関数のファイルが返ってしまうので、元の関数までたどる
+    return os.path.abspath(inspect.getfile(inspect.unwrap(fn)))
+
+
+def _package_module(fn: Callable[..., object]) -> str | None:
+    """fn's module name if the module is in a package, else None.
+
+    The daemon imports such a module by name, so that relative imports in it work.
+    Top-level scripts are loaded from their file, as before.
+    """
+    name = getattr(inspect.unwrap(fn), "__module__", None)
+    if name == "__main__":  # python -m pkg.mod で実行された
+        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        name = getattr(spec, "name", None)
+    return name if name and "." in name else None
+
+
 def _alias_main(script: str) -> None:
     """Make the script's module names point at __main__ in this process.
 
@@ -269,8 +300,13 @@ def _alias_main(script: str) -> None:
     resolve to __main__.Point instead of importing the script a second time.
     """
     main = sys.modules["__main__"]
-    for name in (Path(script).stem, "__tempd_target__"):
-        if name.isidentifier():
+    names = [Path(script).stem, "__tempd_target__"]
+    # python -m pkg.mod で実行されたときは、デーモンは pkg.mod という名前で読み込む
+    spec_name = getattr(getattr(main, "__spec__", None), "name", None)
+    if spec_name:
+        names.append(spec_name)
+    for name in names:
+        if all(part.isidentifier() for part in name.split(".")):
             sys.modules.setdefault(name, main)
 
 
@@ -287,6 +323,7 @@ class _Handle:
         self._name = spec.name
         self._log = log
         self._script = script  # None ならデーモンを通さず、この場で実行する
+        self._module = _package_module(spec.fn)
         if self._script is not None and spec.fn.__module__ == "__main__":
             _alias_main(self._script)
 
@@ -295,7 +332,8 @@ class _Handle:
             return self._spec.local_call(*args, **kwargs)
         if self._spec.batched and not args:
             raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
-        return _call(self._script, Call(self._name, args, kwargs, chain=route()), self._log)
+        msg = Call(self._name, args, kwargs, chain=route())
+        return _call(self._script, msg, self._log, self._module)
 
     def _invoke_map(
         self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
@@ -303,14 +341,13 @@ class _Handle:
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
         msg = Call(self._name, args, kwargs, items=list(items), chain=route())
-        return _call(self._script, msg, self._log)
+        return _call(self._script, msg, self._log, self._module)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
         return _pool().submit(self._invoke, args, kwargs)
 
     def _stop(self) -> bool:
-        script = os.path.abspath(inspect.getfile(self._spec.fn))
-        return request(script, "stop", autostart=False) is not None
+        return request(_source(self._spec.fn), "stop", autostart=False) is not None
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._name}>"
@@ -502,7 +539,7 @@ def tempd(
                 f"@tempd only supports module-level functions, not methods or nested ones: {name}"
             )
         spec = Spec(f, batch_size, max_wait, idle)
-        script = os.path.abspath(inspect.getfile(f))
+        script = _source(f)
         # この場で実行するのは、このデーモンが担当するスクリプトの関数と、TEMPD_DISABLE のとき。
         # 別ファイルの @tempd 関数は、デーモンの中から呼ばれてもそのファイルのデーモンに頼む
         if DISABLED or script == SERVING:

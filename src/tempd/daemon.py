@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import importlib.util
 import logging
 import os
@@ -16,6 +17,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Connection, Listener
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from typing import Literal, TextIO
 
@@ -180,7 +182,32 @@ class _Output:
         return getattr(self.stream, name)
 
 
-def serve(script: str, tag: str, address: str) -> None:
+def _sendable(result: Ok | Err | Stale) -> Ok | Err | Stale:
+    """Replace an exception the client could not unpickle with a RuntimeError.
+
+    The message and the daemon's traceback are kept, so the cause can still be found.
+    """
+    if not isinstance(result, Err):
+        return result
+    try:  # 送れても、呼んだ側で復元できない例外がある（__init__ の引数が違うなど）
+        ForkingPickler.loads(ForkingPickler.dumps(result.exc))
+    except Exception:
+        exc = result.exc
+        try:
+            text = str(exc)
+        except Exception:
+            text = repr(exc)
+        name = type(exc).__qualname__
+        return Err(RuntimeError(f"{name}: {text}" if text else name), result.traceback)
+    return result
+
+
+def serve(script: str, tag: str, address: str, module_name: str | None = None) -> None:
+    """Serve the @tempd functions of script.
+
+    module_name: the script's module name when it is in a package. It is then imported by
+    that name, so relative imports work; otherwise the script is loaded from its file.
+    """
     key = authkey(tag)
     _, log_path = paths(tag)
     sys.stdout = _Output(sys.stdout, log_path)
@@ -208,17 +235,22 @@ def serve(script: str, tag: str, address: str) -> None:
         os.chmod(address, 0o600)
 
     watcher = _Watcher(script)
-    sys.path.insert(0, os.path.dirname(script))
-    # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。
-    # __main__ にすると if __name__ == "__main__": の中まで動いてしまうので使えない
-    name = Path(script).stem
-    if not name.isidentifier() or name in sys.modules:  # 読み込み済みのモジュールと名前がかぶる
-        name = "__tempd_target__"
-    spec = importlib.util.spec_from_file_location(name, script)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)  # ← ここで @tempd が REGISTRY に登録される
+    if module_name is not None:
+        # パッケージの中のモジュールは、相対 import が動くよう名前で import する
+        # （sys.path は呼んだ側と同じなので、同じファイルが読み込まれる）
+        module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
+    else:
+        sys.path.insert(0, os.path.dirname(script))
+        # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。
+        # __main__ にすると if __name__ == "__main__": の中まで動いてしまうので使えない
+        name = Path(script).stem
+        if not name.isidentifier() or name in sys.modules:  # 読み込み済みのモジュールと名前がかぶる
+            name = "__tempd_target__"
+        spec = importlib.util.spec_from_file_location(name, script)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)  # ← ここで @tempd が REGISTRY に登録される
     # 呼び出し側の __main__ で定義されたクラスの値を受け取れるよう、__main__ もこのスクリプトにする
     # （multiprocessing と同じやり方）
     sys.modules["__main__"] = module
@@ -356,9 +388,10 @@ def serve(script: str, tag: str, address: str) -> None:
                     conn.send(Stale())
                     go_stale(result.changed)
                     return
+                result = _sendable(result)
                 try:
                     conn.send(result)
-                except Exception as e:  # 戻り値や例外が pickle できない
+                except Exception as e:  # 戻り値が pickle できない
                     conn.send(
                         Err(RuntimeError(f"cannot send the result: {e!r}"), traceback.format_exc())
                     )
