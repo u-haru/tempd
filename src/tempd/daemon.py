@@ -209,6 +209,18 @@ def _import_by_name(module_name: str, script: str) -> ModuleType | None:
     return module
 
 
+def _add_missing_parents(module_name: str) -> None:
+    """Put empty modules in sys.modules for the parents of module_name that are missing.
+
+    pickle imports a class's module by its full name, which needs the parents too
+    (pytest's importlib mode does the same).
+    """
+    parts = module_name.split(".")
+    for i in range(1, len(parts)):
+        parent = ".".join(parts[:i])
+        sys.modules.setdefault(parent, ModuleType(parent))
+
+
 def _package_root(module_name: str, script: str) -> Path:
     """The folder of the top-level package of module_name, which contains script."""
     top = sys.modules.get(module_name.partition(".")[0])
@@ -280,9 +292,15 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         sys.path.insert(0, os.path.dirname(script))
         # スクリプトはファイル名のモジュールとして読み込む（ログの名前などに出る）。
         # __main__ にすると if __name__ == "__main__": の中まで動いてしまうので使えない
-        name = Path(script).stem
-        if not name.isidentifier() or name in sys.modules:  # 読み込み済みのモジュールと名前がかぶる
-            name = "__tempd_target__"
+        if module_name is not None and module_name not in sys.modules:
+            # 呼んだ側がファイルからドット付きの名前で読んだモジュール（プラグインローダーなど）。
+            # そのクラスの値を受け渡しできるよう、呼んだ側と同じ名前で読む
+            name = module_name
+            _add_missing_parents(name)
+        else:
+            name = Path(script).stem
+            if not name.isidentifier() or name in sys.modules:  # 読み込み済みの名前とかぶる
+                name = "__tempd_target__"
         spec = importlib.util.spec_from_file_location(name, script)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

@@ -696,3 +696,47 @@ def test_module_loaded_from_a_file_under_a_dotted_name(env: Env) -> None:
     me, daemon, value = json.loads(env.out(s))
     assert daemon != me
     assert value == 2
+
+
+def test_values_of_a_module_loaded_under_a_dotted_name_round_trip(env: Env) -> None:
+    # pytest の importlib モードのように、親パッケージは空のモジュールで済ませて、
+    # ファイルを import できない名前で読み込む。そのモジュールのクラスの値も受け渡しできる
+    (env.root / "plugins").mkdir()
+    env.script(
+        "plugins/myplugin.py",
+        """
+        import os
+        from dataclasses import dataclass
+        from tempd import tempd
+
+        @dataclass
+        class Point:
+            x: int
+            pid: int = 0
+
+        @tempd
+        def work(p: Point) -> Point:
+            return Point(p.x * 2, os.getpid())
+        """,
+    )
+    s = env.script(
+        "loader.py",
+        """
+        import importlib.util, json, os, sys, types
+        from pathlib import Path
+
+        if __name__ == "__main__":
+            sys.modules["plugins_ns"] = types.ModuleType("plugins_ns")
+            path = Path(__file__).with_name("plugins") / "myplugin.py"
+            spec = importlib.util.spec_from_file_location("plugins_ns.myplugin", path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            r = mod.work(mod.Point(1))
+            print(json.dumps([os.getpid(), r.pid, r.x, isinstance(r, mod.Point)]))
+        """,
+    )
+    me, daemon, value, same_class = json.loads(env.out(s))
+    assert daemon != me
+    assert value == 2
+    assert same_class
