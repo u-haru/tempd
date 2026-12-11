@@ -606,3 +606,93 @@ def test_package_module_imported_from_another_file_fails_clearly(env: Env) -> No
     assert "daemon failed to start" in r.stderr
     assert str(env.root / "b" / "pkg" / "work.py") in r.stderr
     assert str(env.root / "a" / "pkg" / "work.py") in r.stderr
+
+
+def test_daemon_that_crashes_during_a_slow_import_reports_its_error(env: Env) -> None:
+    # 呼んだ側はすでに接続して待っている（重いモデルの import など）ところで、デーモンが落ちる
+    s = env.script(
+        "slow_crash.py",
+        """
+        import os, time
+        from tempd import tempd
+
+        if os.environ.get("TEMPD_SERVING"):
+            time.sleep(1.5)
+            raise ValueError("broken at import")
+
+        @tempd
+        def f() -> int:
+            return 1
+
+        if __name__ == "__main__":
+            f()
+        """,
+    )
+    r = env.run(s)
+    assert r.returncode == 1
+    assert "daemon failed to start" in r.stderr
+    assert "broken at import" in r.stderr
+
+
+def _run_in(env: Env, cwd: Path, *args: str) -> str:
+    r = subprocess.run(
+        [sys.executable, *args], cwd=cwd, env=env.env, capture_output=True, text=True, timeout=60
+    )
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_package_found_through_a_relative_sys_path_entry(env: Env) -> None:
+    (env.root / "lib" / "pkg").mkdir(parents=True)
+    env.script("lib/pkg/__init__.py", "")
+    env.script("lib/pkg/helper.py", "VALUE = 41\n")
+    env.script("lib/pkg/work.py", PKG_WORK)
+    env.script(
+        "main_rel.py",
+        """
+        import json, os, sys
+        sys.path.insert(0, "lib")  # 相対パス（カレントディレクトリから）
+        from pkg.work import work
+
+        if __name__ == "__main__":
+            r = work(1)
+            print(json.dumps([os.getpid(), r.pid, r.value]))
+        """,
+    )
+    me, daemon, value = json.loads(_run_in(env, env.root, "main_rel.py"))
+    assert daemon != me
+    assert value == 42
+
+
+def test_module_loaded_from_a_file_under_a_dotted_name(env: Env) -> None:
+    # プラグインローダーや pytest の importlib モードのように、import できない名前で読み込む
+    (env.root / "plugins").mkdir()
+    env.script(
+        "plugins/myplugin.py",
+        """
+        import os
+        from tempd import tempd
+
+        @tempd
+        def work(x: int) -> list[int]:
+            return [os.getpid(), x * 2]
+        """,
+    )
+    s = env.script(
+        "loader.py",
+        """
+        import importlib.util, json, os, sys
+        from pathlib import Path
+
+        if __name__ == "__main__":
+            path = Path(__file__).with_name("plugins") / "myplugin.py"
+            spec = importlib.util.spec_from_file_location("plugins_ns.myplugin", path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            print(json.dumps([os.getpid(), *mod.work(1)]))
+        """,
+    )
+    me, daemon, value = json.loads(env.out(s))
+    assert daemon != me
+    assert value == 2

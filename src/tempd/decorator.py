@@ -69,8 +69,9 @@ def _spawn(
 
     module: the script's module name when it is in a package (see _package_module).
     """
-    # sys.path の "" は呼んだ側のカレントディレクトリ（デーモンは別のディレクトリで動く）
-    path = [p or os.getcwd() for p in sys.path]
+    # sys.path の相対パス（"" も）は呼んだ側のカレントディレクトリから見たもの。
+    # デーモンは別のディレクトリで動くので、絶対パスにして渡す
+    path = [os.path.abspath(p) for p in sys.path]
     code = (
         f"import sys; sys.path[:] = {path!r}; "
         f"from tempd.daemon import serve; serve({script!r}, {tag!r}, {address!r}, {module!r})"
@@ -157,6 +158,14 @@ def request(
             raise RuntimeError(
                 f"authentication failed for {address} (delete the .key files in {DIR} and retry)"
             ) from None
+        except (EOFError, ConnectionError):
+            # 接続して待っている間にデーモンが落ちた（スクリプトの import 中など）。
+            # 次は接続を拒否されるので、上で起動に失敗したかを調べてログを出す
+            drops += 1
+            if drops > 3:
+                raise RuntimeError("tempd daemon exited while handling the request") from None
+            time.sleep(0.1)
+            continue
         started = False
         try:
             with conn:

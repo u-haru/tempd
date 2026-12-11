@@ -18,6 +18,7 @@ from multiprocessing import AuthenticationError
 from multiprocessing.connection import Connection, Listener
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from types import ModuleType
 from typing import Literal, TextIO
 
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
@@ -181,6 +182,33 @@ class _Output:
         return getattr(self.stream, name)
 
 
+def _import_by_name(module_name: str, script: str) -> ModuleType | None:
+    """Import a module in a package by name, so that relative imports in it work.
+
+    None if that name cannot be imported: the caller loaded the file under a dotted name
+    itself (a plugin loader, pytest's importlib mode, ...). It is then loaded from its file.
+    """
+    try:
+        module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
+    except ModuleNotFoundError as e:
+        # 見つからないのがこのモジュール自身か親パッケージなら、ファイルから読む。
+        # モジュールの中の import が失敗したのなら、そのままエラーにする
+        if e.name and (module_name == e.name or module_name.startswith(e.name + ".")):
+            return None
+        raise
+    # sys.path は呼んだ側と同じなので普通は同じファイルが読まれるが、
+    # 別のコピーが sys.path の先にあれば止める
+    loaded = getattr(module, "__file__", None)
+    if loaded is None or Path(loaded).resolve() != Path(script).resolve():
+        # 別のコピー（インストール済みのものなど）が読まれると、関数が登録されずに
+        # 「未登録の関数」エラーになって分かりにくいので、起動時に止める
+        raise RuntimeError(
+            f"{module_name} was imported from {loaded}, not from {script} "
+            "(another copy of the package comes first on sys.path)"
+        )
+    return module
+
+
 def _package_root(module_name: str, script: str) -> Path:
     """The folder of the top-level package of module_name, which contains script."""
     top = sys.modules.get(module_name.partition(".")[0])
@@ -245,19 +273,7 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         os.chmod(address, 0o600)
 
     watcher = _Watcher(script)
-    if module_name is not None:
-        # パッケージの中のモジュールは、相対 import が動くよう名前で import する
-        # sys.path は呼んだ側と同じなので普通は同じファイルが読まれるが、
-        # 別のコピーが sys.path の先にあれば下の確認で止める
-        module = importlib.import_module(module_name)  # ← ここで @tempd が REGISTRY に登録される
-        loaded = getattr(module, "__file__", None)
-        if loaded is None or Path(loaded).resolve() != Path(script).resolve():
-            # 別のコピー（インストール済みのものなど）が読まれると、関数が登録されずに
-            # 「未登録の関数」エラーになって分かりにくいので、起動時に止める
-            raise RuntimeError(
-                f"{module_name} was imported from {loaded}, not from {script} "
-                "(another copy of the package comes first on sys.path)"
-            )
+    if module_name is not None and (module := _import_by_name(module_name, script)) is not None:
         # 相対 import で読まれる兄弟モジュールも監視するよう、一番上のパッケージから見る
         watcher.root = _package_root(module_name, script)
     else:
