@@ -24,7 +24,7 @@ class Env:
 
     def script(self, name: str, code: str) -> Path:
         path = self.root / name
-        path.write_text(textwrap.dedent(code))
+        path.write_text(textwrap.dedent(code), encoding="utf-8")
         return path
 
     def run(self, path: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
