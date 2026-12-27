@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import logging
@@ -12,18 +13,18 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapping
 from concurrent.futures import Future
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Connection, Listener
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from types import ModuleType
-from typing import Literal, TextIO
+from typing import Literal, TextIO, cast
 
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
 from tempd.decorator import REGISTRY, Spec, on_route
-from tempd.messages import Call, Err, Ok, Stale, Started
+from tempd.messages import Call, Err, Item, Ok, Stale, Started
 
 log = logging.getLogger(__name__)
 
@@ -252,6 +253,81 @@ def _sendable(result: Ok | Err | Stale) -> Ok | Err | Stale:
     return result
 
 
+def _send_item(value: object, send: Callable[[Item], None], gone: Callable[[], bool]) -> None:
+    if gone():
+        raise ConnectionAbortedError("the client has stopped the call")
+    try:
+        send(Item(value))
+    except ConnectionError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"cannot send the yielded value: {e!r}") from e
+
+
+def _send_items(
+    gen: Generator[object, object, object],
+    send: Callable[[Item], None],
+    gone: Callable[[], bool],
+) -> object:
+    """Send each value of gen as it is yielded, and return gen's return value.
+
+    If the client is gone, or the value cannot be pickled, gen is closed.
+    """
+    with contextlib.closing(gen):
+        while True:
+            try:
+                value = next(gen)
+            except StopIteration as e:
+                return e.value
+            _send_item(value, send, gone)
+
+
+async def _asend_items(
+    gen: AsyncGenerator[object, object],
+    send: Callable[[Item], None],
+    gone: Callable[[], bool],
+    closing: threading.Event,
+) -> None:
+    """The same as _send_items, for an async generator. Sets closing before closing gen."""
+    async with contextlib.aclosing(gen):
+        async for value in gen:
+            try:
+                _send_item(value, send, gone)
+            except BaseException:
+                closing.set()
+                raise
+
+
+async def _watch(
+    coro: Coroutine[object, object, object], gone: Callable[[], bool], closing: threading.Event
+) -> asyncio.Task[object]:
+    """Run coro and return its finished task.
+
+    coro is cancelled once gone() is true (the client has stopped the call), unless it is already
+    cleaning up (closing is set). Either way, this waits until it has finished.
+    """
+    task = asyncio.create_task(coro)
+    while not task.done():
+        await asyncio.wait({task}, timeout=0.1)
+        if not task.done() and gone():
+            if not closing.is_set():  # 後始末の途中でキャンセルすると、後始末が中断されてしまう
+                task.cancel()
+            await asyncio.wait({task})
+    return task
+
+
+def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Keep loop running for the life of the daemon."""
+    asyncio.set_event_loop(loop)
+    while True:
+        try:
+            loop.run_forever()
+        except (SystemExit, KeyboardInterrupt):
+            # 関数の中の sys.exit() はループごと止めてしまうので、動かし直す
+            # （例外そのものは、呼んだ側にも返る）
+            log.warning("restarting the event loop after sys.exit() in an async function")
+
+
 def serve(script: str, tag: str, address: str, module_name: str | None = None) -> None:
     """Serve the @tempd functions of script.
 
@@ -367,18 +443,64 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         if _spec.batched:
             batchers[_name] = _Batcher(_spec, run_batch_locked)
 
-    def run_here(spec: Spec, msg: Call, chain: tuple[str, ...]) -> Ok | Err:
+    # async の関数はすべてこのループで動かす。呼び出しごとに作り直すと、関数が使い回す
+    # 非同期クライアントなどが、閉じたループに紐づいて使えなくなる
+    # （循環呼び出しだけは別。run_here を参照）
+    loop = asyncio.new_event_loop()
+    if any(s.coroutine or s.async_streaming for s in REGISTRY.values()):
+        threading.Thread(target=_run_loop, args=(loop,), daemon=True).start()
+
+    def run_here(
+        spec: Spec,
+        msg: Call,
+        chain: tuple[str, ...],
+        send: Callable[[Item], None],
+        gone: Callable[[], bool],
+        circular: bool = False,
+    ) -> Ok | Err:
         """Run the call in this thread, with chain as the route for calls it makes."""
+
+        def run_async(coro: Coroutine[object, object, object], closing: threading.Event) -> object:
+            watch = _watch(coro, gone, closing)
+            if circular:
+                # 上流の async 関数が、同期呼び出しでループを止めたままこの結果を待つことがある。
+                # 同じループでは永久に動けないので、別のループで動かす
+                return asyncio.run(watch).result()
+            return asyncio.run_coroutine_threadsafe(watch, loop).result().result()
+
         try:
+            if (spec.streaming or spec.async_streaming or spec.coroutine) and gone():
+                # 順番を待っている間に、呼んだ側がいなくなった
+                raise ConnectionAbortedError("the client has stopped the call")
             with on_route(chain):
                 if msg.items is None:
-                    return Ok(spec.local_call(*msg.args, **msg.kwargs))
+                    value = spec.local_call(*msg.args, **msg.kwargs)
+                    if spec.streaming:
+                        gen = cast("Generator[object, object, object]", value)
+                        value = _send_items(gen, send, gone)
+                    elif spec.async_streaming:
+                        agen = cast("AsyncGenerator[object, object]", value)
+                        closing = threading.Event()
+                        value = run_async(_asend_items(agen, send, gone, closing), closing)
+                    elif spec.coroutine:
+                        coro = cast("Coroutine[object, object, object]", value)
+                        value = run_async(coro, threading.Event())
+                    return Ok(value)
                 return Ok(spec.local_map(msg.items, *msg.args, **msg.kwargs))
         except BaseException as e:
             return Err(e, traceback.format_exc())
 
-    def execute(msg: Call, started: Callable[[], None]) -> Ok | Err | Stale:
-        """Run msg. started() is called just before the function starts running."""
+    def execute(
+        msg: Call,
+        started: Callable[[], None],
+        send: Callable[[Item], None],
+        gone: Callable[[], bool],
+    ) -> Ok | Err | Stale:
+        """Run msg. started() is called just before the function starts running.
+
+        send() is called with each value of a generator function. An async function is
+        cancelled once gone() is true.
+        """
         spec = REGISTRY[msg.name]
         args, kwargs = msg.args, msg.kwargs
 
@@ -386,7 +508,7 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
             # 自分が上流で結果待ち（A → B → A）。ロックやバッチを待つとデッドロックするので、
             # その場で実行する（同じプロセス内の再帰呼び出しと同じ）
             started()
-            return run_here(spec, msg, msg.chain)
+            return run_here(spec, msg, msg.chain, send, gone, circular=True)
 
         if spec.batched:
             if msg.items is None:  # 1件: 第1引数がバッチ対象、残りはグループ分けのキー
@@ -410,7 +532,7 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
                 return Stale(changed)
             started()
             try:
-                return run_here(spec, msg, (*msg.chain, script))
+                return run_here(spec, msg, (*msg.chain, script), send, gone)
             finally:
                 last_used[0] = time.monotonic()
                 watcher.scan()  # 関数内で遅延 import されたものを拾う
@@ -435,13 +557,33 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
                         with contextlib.suppress(OSError, ValueError):
                             conn.send(Started())
 
+                def gone() -> bool:
+                    # 呼んだ側は Call のあと何も送らないので、読めるものがあれば切断
+                    try:
+                        return conn.poll()
+                    except OSError:
+                        return True
+
+                def send(item: Item) -> None:
+                    # conn.send() は、切断されていると Python 3.13 で BufferError の表示を残すので、
+                    # 先に bytes にしてから送る
+                    conn.send_bytes(bytes(ForkingPickler.dumps(item)))
+
                 try:
-                    result = execute(msg, started)
+                    result = execute(msg, started, send, gone)
                 except Exception as e:  # 未登録の関数名など
                     result = Err(e, traceback.format_exc())
                 if isinstance(result, Stale) and result.changed:
                     conn.send(Stale())
                     go_stale(result.changed)
+                    return
+                if gone():  # 結果を受け取る相手がいない
+                    if isinstance(result, Err) and not isinstance(
+                        result.exc, (ConnectionError, asyncio.CancelledError)
+                    ):
+                        log.warning(
+                            "%s failed after its caller left:\n%s", msg.name, result.traceback
+                        )
                     return
                 result = _sendable(result)
                 try:

@@ -378,7 +378,7 @@ def test_stop_during_a_call_does_not_start_it_again(env: Env) -> None:
 @pytest.mark.parametrize(
     ("code", "message"),
     [
-        ("@tempd\nasync def f() -> None: ...", "does not support async functions"),
+        ("@tempd(batch_size=2)\nasync def f(x) -> None: ...", "does not support async functions"),
         ("class C:\n    @tempd\n    def m(self) -> None: ...", "only supports module-level"),
         (
             "def outer():\n    @tempd\n    def inner() -> None: ...\nouter()",
@@ -740,3 +740,711 @@ def test_values_of_a_module_loaded_under_a_dotted_name_round_trip(env: Env) -> N
     assert daemon != me
     assert value == 2
     assert same_class
+
+
+GEN = """
+    import json, os, sys, time
+    from collections.abc import Generator, Iterator
+    from pathlib import Path
+    from tempd import tempd
+
+    LOG = Path(__file__).with_name("log.txt")
+
+    @tempd
+    def count(n: int, delay: float = 0.0) -> Generator[int, None, str]:
+        try:
+            for i in range(n):
+                yield i
+                time.sleep(delay)
+        finally:
+            LOG.write_text("closed")
+        return f"done in {os.getpid()}"
+
+    @tempd
+    def pid() -> int:
+        return os.getpid()
+
+    @tempd
+    def bad(kind: str) -> Iterator[object]:
+        yield 1
+        if kind == "raise":
+            raise ValueError("boom")
+        if kind == "exit":
+            os._exit(3)
+        yield lambda: None
+"""
+
+
+def test_generator_values_arrive_as_they_are_yielded(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    def collect():
+        times = []
+        for _ in count(3, 0.5):
+            times.append(time.monotonic())
+        ret = yield from count(2)
+        print(json.dumps([times[-1] - times[0], ret, pid()]))
+
+    if __name__ == "__main__":
+        print(json.dumps(list(collect())))
+    """,
+    )
+    timing, values = env.out(s).splitlines()
+    spread, ret, daemon = json.loads(timing)
+    assert spread > 0.7  # まとめて届くと 0 に近くなる
+    assert ret == f"done in {daemon}"
+    assert json.loads(values) == [0, 1]
+
+
+def test_generator_runs_ahead_so_the_loop_can_call_the_same_daemon(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        print(json.dumps([[i, pid() == pid()] for i in count(3)]))
+    """,
+    )
+    assert json.loads(env.out(s)) == [[0, True], [1, True], [2, True]]
+
+
+def test_leaving_the_loop_early_closes_the_generator(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        for i in count(10**9, 0.05):
+            if i == 2:
+                break
+        pid()  # ロックが外れるまで待つ
+        print(LOG.read_text())
+    """,
+    )
+    assert env.out(s).strip() == "closed"
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("raise", "ValueError: boom"),
+        ("lambda", "RuntimeError: cannot send the yielded value"),
+        ("exit", "RuntimeError: tempd daemon exited while running the call"),
+    ],
+)
+def test_generator_error_comes_after_the_values_before_it(env: Env, kind: str, error: str) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        for x in bad(sys.argv[1]):
+            print(x, flush=True)
+    """,
+    )
+    r = env.run(s, kind)
+    assert r.returncode == 1
+    assert r.stdout == "1\n"
+    assert error in r.stderr
+
+
+@pytest.mark.parametrize("disable", ["", "1"])
+def test_generator_functions_reject_map_and_submit(env: Env, disable: str) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        for call in (lambda: count.map([1]), lambda: count.submit(1)):
+            try:
+                call()
+            except TypeError as e:
+                print(e)
+    """,
+    )
+    out = env.out(s, **({"TEMPD_DISABLE": disable} if disable else {}))
+    assert out.count("is a generator function") == 2
+
+
+def test_generator_send_and_throw_are_errors(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        for use in (lambda g: g.send(1), lambda g: g.throw(ValueError("x"))):
+            g = count(3)
+            next(g)
+            try:
+                use(g)
+            except TypeError as e:
+                print(e)
+    """,
+    )
+    out = env.out(s)
+    assert "send() does not work" in out
+    assert "throw() does not work" in out
+
+
+ASYNC = """
+    import asyncio, contextlib, functools, json, os, sys, time
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+    from tempd import tempd
+
+    LOG = Path(__file__).with_name("log.txt")
+
+    @functools.cache
+    def loop_id(_: None = None) -> int:
+        return id(asyncio.get_running_loop())
+
+    @tempd
+    async def work(x: int) -> list[object]:
+        await asyncio.sleep(0.01)
+        # 前の呼び出しと同じループで動いているか
+        return [os.getpid(), x * 2, loop_id() == id(asyncio.get_running_loop())]
+
+    @tempd
+    async def fail(kind: str) -> None:
+        await asyncio.sleep(0)
+        if kind == "exit":
+            sys.exit(3)
+        raise ValueError("boom")
+
+    @tempd
+    async def count(n: int, delay: float = 0.0) -> AsyncIterator[int]:
+        try:
+            for i in range(n):
+                yield i
+                await asyncio.sleep(delay)
+        finally:
+            LOG.write_text("closed")
+
+    @tempd
+    async def bad() -> AsyncIterator[object]:
+        yield 1
+        yield lambda: None
+"""
+
+
+@pytest.mark.parametrize("disable", ["", "1"])
+def test_async_function_is_awaited(env: Env, disable: str) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    async def main():
+        return [os.getpid(), await asyncio.gather(work(1), work(2)), await work(3)]
+
+    if __name__ == "__main__":
+        print(json.dumps(asyncio.run(main())))
+    """,
+    )
+    me, both, last = json.loads(env.out(s, **({"TEMPD_DISABLE": disable} if disable else {})))
+    assert [r[1:] for r in [*both, last]] == [[2, True], [4, True], [6, True]]
+    assert (last[0] == me) == bool(disable)
+
+
+def test_async_function_errors_do_not_stop_the_event_loop(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    async def main():
+        for kind in ("raise", "exit"):
+            try:
+                await fail(kind)
+            except (ValueError, SystemExit) as e:
+                print(repr(e))
+        print((await work(1))[1:])
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    assert env.out(s).splitlines() == ["ValueError('boom')", "SystemExit(3)", "[2, True]"]
+
+
+def test_async_generator_streams_without_blocking_the_event_loop(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    async def main():
+        ticks = 0
+
+        async def tick():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.05)
+                ticks += 1
+
+        task = asyncio.create_task(tick())
+        await work(0)  # デーモンの起動を済ませておく
+        times, seen, ticks = [], [], 0
+        async for i in count(3, 0.5):
+            times.append(time.monotonic())
+            seen.append(ticks)
+        task.cancel()
+        inner = [[i, (await work(i))[1]] async for i in count(3)]
+        print(json.dumps([times[-1] - times[0], seen[-1] - seen[0], inner]))
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    spread, ticks, inner = json.loads(env.out(s))
+    assert spread > 0.7
+    assert ticks > 5
+    assert inner == [[0, 0], [1, 2], [2, 4]]
+
+
+def test_async_generator_stops_when_closed_early(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    async def main():
+        async with contextlib.aclosing(count(10**9, 0.05)) as it:
+            async for i in it:
+                if i == 2:
+                    break
+        await work(1)  # ロックが外れるまで待つ
+        print(LOG.read_text())
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    assert env.out(s).strip() == "closed"
+
+
+def test_async_generator_errors(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    async def main():
+        try:
+            async for x in bad():
+                print(x)
+        except RuntimeError as e:
+            print(e)
+        for use in (lambda g: g.asend(1), lambda g: g.athrow(ValueError("x"))):
+            g = count(3)
+            await anext(g)
+            try:
+                await use(g)
+            except TypeError as e:
+                print(e)
+        for f in (work, count):
+            for call in (lambda: f.map([1]), lambda: f.submit(1)):
+                try:
+                    call()
+                except TypeError as e:
+                    print(e)
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    out = env.out(s)
+    assert out.startswith("1\ncannot send the yielded value")
+    assert "asend() does not work" in out
+    assert "athrow() does not work" in out
+    assert out.count("cannot run") == 4
+
+
+def test_cancelling_an_async_call_cancels_the_function(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    @tempd
+    async def slow(name: str) -> None:
+        with LOG.open("a") as f:
+            f.write(f"{name} started\\n")
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.3)  # 後始末が終わるまで、次の呼び出しは待つ
+            with LOG.open("a") as f:
+                f.write(f"{name} cleaned up\\n")
+
+    @tempd
+    async def slow_items() -> AsyncIterator[int]:
+        yield 1
+        await slow("generator")
+
+    async def main():
+        await work(0)
+        running = asyncio.create_task(slow("running"))
+        await asyncio.sleep(0.5)
+        waiting = asyncio.create_task(slow("waiting"))  # ロック待ち。実行されないまま終わる
+        await asyncio.sleep(0.3)
+        waiting.cancel()
+        await asyncio.sleep(0.3)
+        running.cancel()
+        print(await asyncio.gather(running, waiting, return_exceptions=True))
+        await work(1)
+        print(LOG.read_text())
+        async for _ in slow_items():
+            break
+        await work(1)
+        print(LOG.read_text())
+
+    if __name__ == "__main__":
+        start = time.monotonic()
+        asyncio.run(main())
+        assert time.monotonic() - start < 20
+    """,
+    )
+    out = env.out(s)
+    assert out.count("CancelledError") == 2
+    assert "waiting started" not in out
+    running = "running started\nrunning cleaned up\n"
+    assert out.split("\n", 1)[1].startswith(running)
+    assert out.rstrip().endswith("generator started\ngenerator cleaned up")
+
+
+def test_async_generator_cleanup_is_not_cancelled(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    @tempd
+    async def items() -> AsyncIterator[int]:
+        try:
+            while True:
+                yield 1
+                await asyncio.sleep(0.001)
+        finally:
+            await asyncio.sleep(0.5)
+            LOG.write_text("cleaned up")
+
+    async def main():
+        async with contextlib.aclosing(items()) as it:
+            async for _ in it:
+                break
+        await work(1)
+        print(LOG.read_text())
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    assert env.out(s).strip() == "cleaned up"
+
+
+def test_generator_abandoned_while_queued_does_not_run(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        """
+        import subprocess, sys, time
+        from pathlib import Path
+        from tempd import tempd
+
+        LOG = Path(__file__).with_name("log.txt")
+
+        @tempd
+        def slow() -> None:
+            time.sleep(2)
+
+        @tempd
+        def items():
+            LOG.write_text("ran")
+            yield 1
+
+        @tempd
+        def ping() -> None: ...
+
+        if __name__ == "__main__":
+            if len(sys.argv) > 1:
+                list(items())
+                sys.exit()
+            ping()
+            running = slow.submit()
+            time.sleep(0.2)
+            p = subprocess.Popen([sys.executable, __file__, "child"])
+            time.sleep(1)
+            assert p.poll() is None and not running.done()  # 順番待ちの間に止める
+            p.kill()
+            p.wait()
+            running.result()
+            ping()
+            print(LOG.exists())
+        """,
+    )
+    assert env.out(s).strip() == "False"
+
+
+def test_circular_call_to_an_async_function_while_the_loop_is_blocked(env: Env) -> None:
+    env.script(
+        "b.py",
+        """
+        import asyncio
+        from tempd import tempd
+
+        @tempd
+        def back() -> str:
+            import a
+            return asyncio.run(a.inner())
+
+        @tempd
+        async def aback() -> str:
+            import a
+            return await a.inner()
+        """,
+    )
+    s = env.script(
+        "a.py",
+        """
+        import asyncio
+        import b
+        from tempd import tempd
+
+        @tempd
+        async def outer(blocking: bool) -> str:
+            return b.back() if blocking else await b.aback()
+
+        @tempd
+        async def inner() -> str:
+            await asyncio.sleep(0)
+            return "inner"
+
+        async def main():
+            for blocking in (True, False, True):
+                print(await asyncio.wait_for(outer(blocking), 20))
+
+        if __name__ == "__main__":
+            asyncio.run(main())
+        """,
+    )
+    assert env.out(s).split() == ["inner"] * 3
+
+
+@pytest.mark.parametrize("way", ["break", "raise", "variable", "submit", "cancel"])
+def test_abandoned_circular_calls_do_not_deadlock(env: Env, way: str) -> None:
+    env.script(
+        "b.py",
+        """
+        import asyncio
+        from tempd import tempd
+
+        @tempd
+        def items():
+            import a
+            for i in range(10**9):
+                yield a.leaf(i)
+
+        @tempd
+        def work() -> None:
+            import a
+            for i in range(20):
+                a.leaf(i)
+            with open("done.txt", "a") as f:
+                f.write("x")
+
+        @tempd
+        async def awork() -> None:
+            while True:
+                await asyncio.to_thread(leaf)
+                await asyncio.sleep(0)
+
+        def leaf():
+            import a
+            return a.leaf(0)
+        """,
+    )
+    s = env.script(
+        "a.py",
+        """
+        import asyncio, os, sys, time
+        import b
+        from tempd import tempd
+
+        os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+        @tempd
+        def leaf(x: int) -> int:
+            time.sleep(0.01)
+            return x
+
+        @tempd
+        def first(way: str) -> int:
+            if way == "submit":
+                b.work.submit()
+                return 0
+            if way == "variable":  # 例外が変数を掴んだままでも閉じられるか
+                it = b.items()
+                for x in it:
+                    raise ValueError(x)
+            for x in b.items():
+                if way == "raise":
+                    raise ValueError(x)
+                break
+            return x
+
+        @tempd
+        async def cancel() -> int:
+            try:
+                await asyncio.wait_for(b.awork(), 0.3)
+            except asyncio.TimeoutError:
+                return 0
+
+        if __name__ == "__main__":
+            for _ in range(4):
+                try:
+                    x = asyncio.run(cancel()) if sys.argv[1] == "cancel" else first(sys.argv[1])
+                except ValueError as e:
+                    x = e.args[0]
+                print(x)
+            print(leaf(5))
+            while sys.argv[1] == "submit":  # 終わる前に止めると、デーモンがまた起動してしまう
+                if os.path.exists("done.txt") and os.path.getsize("done.txt") == 4:
+                    break
+                time.sleep(0.05)
+        """,
+    )
+    assert env.out(s, way).split() == ["0"] * 4 + ["5"]
+
+
+def test_circular_async_call_when_the_loop_is_blocked_later(env: Env) -> None:
+    env.script(
+        "b.py",
+        """
+        import asyncio
+        from tempd import tempd
+
+        @tempd
+        def items(n: int):
+            import a
+            for i in range(n):
+                yield asyncio.run(a.inner(i))
+        """,
+    )
+    s = env.script(
+        "a.py",
+        """
+        import asyncio
+        import b
+        from tempd import tempd
+
+        @tempd
+        async def outer() -> list[int]:
+            out = []
+            for x in b.items(3):
+                out.append(x)
+                await asyncio.sleep(0.1)  # この間はループが動いている
+            return out
+
+        @tempd
+        async def inner(i: int) -> int:
+            await asyncio.sleep(0.2)
+            return i
+
+        if __name__ == "__main__":
+            print(asyncio.run(outer()))
+        """,
+    )
+    assert env.out(s).strip() == "[0, 1, 2]"
+
+
+def test_leaving_loops_early_prints_nothing_in_the_daemon(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    if __name__ == "__main__":
+        for _ in range(60):
+            for _ in count(10**9):
+                break
+        pid()
+    """,
+    )
+    env.out(s)
+    logs = "".join(p.read_text() for p in (env.root / "d").glob("*.log"))
+    assert "started for" in logs
+    assert "Error" not in logs
+
+
+def test_cancelled_await_does_not_delay_exit(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        ASYNC
+        + """
+    @tempd
+    async def busy() -> None:
+        time.sleep(8)  # await しないので、キャンセルしても止まらない
+
+    async def main():
+        await work(1)
+        try:
+            await asyncio.wait_for(busy(), 0.5)
+        except asyncio.TimeoutError:
+            print("timeout")
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+    """,
+    )
+    start = time.monotonic()
+    assert env.out(s).strip() == "timeout"
+    assert time.monotonic() - start < 6
+
+
+def test_exiting_while_a_generator_runs_prints_nothing_in_the_daemon(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        GEN
+        + """
+    @tempd
+    def collect() -> None:
+        import gc
+        gc.collect()
+
+    if __name__ == "__main__":
+        if len(sys.argv) > 1:
+            collect()
+        else:
+            for _ in count(10**9):
+                break
+    """,
+    )
+    for _ in range(10):
+        env.out(s)
+    env.out(s, "collect")
+    logs = "".join(p.read_text() for p in (env.root / "d").glob("*.log"))
+    assert "started for" in logs
+    assert "Error" not in logs
+
+
+def test_error_after_the_caller_left_is_logged(env: Env) -> None:
+    s = env.script(
+        "gen.py",
+        """
+        from tempd import tempd
+
+        @tempd
+        def items():
+            try:
+                while True:
+                    yield 1
+            finally:
+                raise ValueError("cleanup failed")
+
+        @tempd
+        def ping() -> None: ...
+
+        if __name__ == "__main__":
+            for _ in items():
+                break
+            ping()
+        """,
+    )
+    env.out(s)
+    logs = "".join(p.read_text() for p in (env.root / "d").glob("*.log"))
+    assert "items failed after its caller left" in logs
+    assert "ValueError: cleanup failed" in logs

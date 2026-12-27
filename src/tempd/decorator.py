@@ -7,11 +7,12 @@ import collections
 import contextlib
 import inspect
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Concatenate, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from tempd.config import DIR, DISABLED, SERVING, START_TIMEOUT, WIN, authkey, ident, paths
-from tempd.messages import Call, Err, Ok, Stale, Started
+from tempd.messages import Call, Err, Item, Ok, Stale, Started
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -110,12 +111,16 @@ def request(
     autostart: bool = True,
     log: str | os.PathLike[str] | None = None,
     module: str | None = None,
+    on_item: Callable[[Item], None] | None = None,
+    cancelled: threading.Event | None = None,
 ) -> Ok | Err | None:
     """Send msg to the daemon and return its reply.
 
-    Returns None if the daemon is not running and autostart is False.
+    Returns None if the daemon is not running and autostart is False, or if cancelled was set.
     log: where a daemon started by this call writes its output. None means the terminal.
     module: passed to a daemon started by this call (see _spawn).
+    on_item: called with each value of a generator function, before the reply is returned.
+    cancelled: setting it from another thread stops an async function or a generator.
     """
     tag, address = ident(script)
     key = authkey(tag)
@@ -127,7 +132,7 @@ def request(
     spawned_at: float | None = None
     proc: subprocess.Popen[bytes] | None = None
     drops = 0
-    while True:
+    while cancelled is None or not cancelled.is_set():
         try:
             conn = Client(address, authkey=key)
         except (FileNotFoundError, ConnectionRefusedError):
@@ -170,9 +175,22 @@ def request(
         try:
             with conn:
                 conn.send(msg)
-                first: Started | Ok | Err | Stale = conn.recv()
-                started = isinstance(first, Started)
-                reply: Ok | Err | Stale = conn.recv() if isinstance(first, Started) else first
+                while True:
+                    # 中断されていないか、時々確かめながら待つ
+                    while cancelled is not None:
+                        ready = conn.poll(0.1)
+                        if cancelled.is_set():
+                            return None  # 切断すれば、デーモン側も止まる
+                        if ready:
+                            break
+                    reply: Started | Item | Ok | Err | Stale = conn.recv()
+                    if isinstance(reply, Started):
+                        started = True
+                    elif isinstance(reply, Item):
+                        if on_item is not None:
+                            on_item(reply)
+                    else:
+                        break
         except (EOFError, ConnectionError):
             if started:
                 # 実行中に落ちた（segfault、OOM killer、tempd stop など）。
@@ -193,10 +211,109 @@ def request(
             time.sleep(0.3)
             continue
         return reply
+    return None
 
 
 def _call(script: str, msg: Call, log: str | os.PathLike[str] | None, module: str | None) -> object:
-    reply = request(script, msg, log=log, module=module)
+    return _value(request(script, msg, log=log, module=module))
+
+
+def _receive(
+    script: str,
+    msg: Call,
+    log: str | os.PathLike[str] | None,
+    module: str | None,
+    put: Callable[[Item | Ok | Err | BaseException | None], None],
+) -> threading.Event:
+    """Send msg from a new thread and put() each yielded value, then the reply or an exception.
+
+    The thread reads ahead of the caller. The daemon runs one call at a time, so a slow
+    caller would otherwise block every other call until it has read the last value.
+
+    Setting the returned event stops the function at its next yield.
+    """
+    cancelled = threading.Event()
+
+    def run() -> None:
+        try:
+            put(request(script, msg, log=log, module=module, on_item=put, cancelled=cancelled))
+        except BaseException as e:  # 呼んだ側で投げ直す
+            put(e)
+
+    threading.Thread(target=run, name="tempd-stream", daemon=True).start()
+    return cancelled
+
+
+def _stream(
+    script: str,
+    name: str,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    log: str | os.PathLike[str] | None,
+    module: str | None,
+) -> Generator[object, object, object]:
+    """Call a generator function in the daemon and yield its values as they arrive."""
+    msg = Call(name, args, kwargs, chain=route())
+    received: queue.SimpleQueue[Item | Ok | Err | BaseException | None] = queue.SimpleQueue()
+    cancelled = _receive(script, msg, log, module, received.put)
+
+    def get() -> Item | Ok | Err | BaseException | None:
+        while True:
+            # Windows では、時間制限なしの get() は Ctrl+C で中断できない
+            with contextlib.suppress(queue.Empty):
+                return received.get(timeout=0.2)
+
+    try:
+        while isinstance(got := get(), Item):
+            try:
+                sent = yield got.value
+            except Exception as e:
+                raise TypeError(f"{name}: throw() does not work through the tempd daemon") from e
+            if sent is not None:
+                raise TypeError(f"{name}: send() does not work through the tempd daemon")
+    finally:
+        cancelled.set()  # break などで途中でやめたとき、デーモン側も止める
+    if isinstance(got, BaseException):
+        raise got
+    return _value(got)
+
+
+async def _astream(
+    script: str,
+    name: str,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+    log: str | os.PathLike[str] | None,
+    module: str | None,
+) -> AsyncGenerator[object, object]:
+    """Call an async generator function in the daemon and yield its values as they arrive."""
+    msg = Call(name, args, kwargs, chain=route())
+    loop = asyncio.get_running_loop()
+    received: asyncio.Queue[Item | Ok | Err | BaseException | None] = asyncio.Queue()
+
+    def put(got: Item | Ok | Err | BaseException | None) -> None:
+        try:
+            loop.call_soon_threadsafe(received.put_nowait, got)
+        except RuntimeError:  # 読み終わる前にイベントループが閉じられた
+            cancelled.set()
+
+    cancelled = _receive(script, msg, log, module, put)
+    try:
+        while isinstance(got := await received.get(), Item):
+            try:
+                sent = yield got.value
+            except Exception as e:
+                raise TypeError(f"{name}: athrow() does not work through the tempd daemon") from e
+            if sent is not None:
+                raise TypeError(f"{name}: asend() does not work through the tempd daemon")
+    finally:
+        cancelled.set()
+    if isinstance(got, BaseException):
+        raise got
+    _value(got)
+
+
+def _value(reply: Ok | Err | None) -> object:
     if isinstance(reply, Ok):
         return reply.value
     if reply is None:  # autostart=True なので来ないはず
@@ -224,6 +341,10 @@ class Spec:
         self.fn, self.batch_size, self.max_wait = fn, batch_size, max_wait
         self.idle = idle
         self.name: str = getattr(fn, "__qualname__", repr(fn))
+        # バッチの関数は yield で書かれていても、結果をリストにまとめて返す
+        self.streaming = batch_size is None and inspect.isgeneratorfunction(fn)
+        self.async_streaming = inspect.isasyncgenfunction(fn)
+        self.coroutine = inspect.iscoroutinefunction(fn)
 
     def normalize(
         self, args: tuple[object, ...], kwargs: Mapping[str, object]
@@ -341,19 +462,48 @@ class _Handle:
             return self._spec.local_call(*args, **kwargs)
         if self._spec.batched and not args:
             raise TypeError(f"{self._name}: pass the batch item as the first positional argument")
+        if self._spec.streaming:
+            return _stream(self._script, self._name, args, kwargs, self._log, self._module)
+        if self._spec.async_streaming:
+            return _astream(self._script, self._name, args, kwargs, self._log, self._module)
+        if self._spec.coroutine:
+            return self._await_call(self._script, args, kwargs)
         msg = Call(self._name, args, kwargs, chain=route())
         return _call(self._script, msg, self._log, self._module)
+
+    async def _await_call(
+        self, script: str, args: tuple[object, ...], kwargs: Mapping[str, object]
+    ) -> object:
+        cancelled = threading.Event()
+        msg = Call(self._name, args, kwargs, chain=route())
+        future = _pool().submit(
+            request, script, msg, log=self._log, module=self._module, cancelled=cancelled
+        )
+        try:
+            return _value(await asyncio.wrap_future(future))
+        finally:
+            cancelled.set()  # キャンセルされたとき、デーモン側も止める
 
     def _invoke_map(
         self, items: Iterable[object], args: tuple[object, ...], kwargs: Mapping[str, object]
     ) -> object:
+        self._require_plain("map")
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
         msg = Call(self._name, args, kwargs, items=list(items), chain=route())
         return _call(self._script, msg, self._log, self._module)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
+        self._require_plain("submit and acall")
         return _pool().submit(self._invoke, args, kwargs)
+
+    def _require_plain(self, method: str) -> None:
+        if self._spec.streaming or self._spec.async_streaming:
+            raise TypeError(f"{self._name} is a generator function, which {method} cannot run")
+        if self._spec.coroutine:
+            raise TypeError(
+                f"{self._name} is an async function, which {method} cannot run (await it instead)"
+            )
 
     def _stop(self) -> bool:
         return request(_source(self._spec.fn), "stop", autostart=False) is not None
@@ -378,6 +528,28 @@ class Tempd(_Handle, Generic[P, R]):
     Call it with the same arguments as the original. The call goes to the daemon of its
     script, which is started if it is not running, and the result comes back. An exception
     raised in the daemon is raised again here, with the daemon's traceback as its cause.
+
+    Generators are read with `for`, `async def` functions are awaited, and async generators
+    are read with `async for`, as without the decorator. Leaving a loop early stops the
+    function at its next `yield`. If you keep the generator in a variable, close it yourself,
+    for example with `contextlib.closing` or `contextlib.aclosing`; until then it can keep
+    other calls waiting. Cancelling an `async def` call or leaving an async generator early
+    also cancels what the function is awaiting, even in a `finally` block. Use
+    `asyncio.shield` for cleanup that must finish.
+
+    Async calls run one at a time too: `asyncio.gather` does not make them overlap.
+
+    If scripts call each other in a cycle (A calls B, which calls A), calls back into A do not
+    wait their turn. If B's function is a generator, they can run at the same time as the loop
+    reading it, or as an unrelated function of A once that loop was left early. Async
+    functions called back this way run in an event loop of their own, so they cannot use
+    clients, locks or other objects tied to the usual one.
+
+    The daemon does not wait for values to be read. While an endless generator is being read,
+    unread values pile up in memory, and calling a function of the same script waits forever.
+
+    `send` and `throw` raise a `TypeError`. `map`, `submit` and `acall` do too, for generators
+    and async functions.
 
     With `TEMPD_DISABLE=1`, or when called inside its own daemon, it runs the function in
     this process instead.
@@ -518,7 +690,7 @@ def tempd(
     """Run the decorated function in a daemon that stays alive between runs.
 
     Use it as `@tempd`, or with options as `@tempd(idle=300)`. The function must be defined
-    at module level and must not be async.
+    at module level.
 
     Without `batch_size` you get a `Tempd`, called with the same arguments as the original.
     With it you get a `Batched`: write the function to take a list as its first argument and
@@ -536,13 +708,15 @@ def tempd(
             terminal. Pass a file path to write there, or `os.devnull` to hide it.
 
     Raises:
-        TypeError: The function is async, a method or a nested function.
+        TypeError: The function is a method or a nested function, or is async with `batch_size`.
     """
 
     def deco(f: Callable[..., object]) -> _Handle:
         name = getattr(f, "__qualname__", repr(f))
-        if inspect.iscoroutinefunction(f):
-            raise TypeError(f"@tempd does not support async functions: {name}")
+        if batch_size is not None and (
+            inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f)
+        ):
+            raise TypeError(f"@tempd(batch_size=...) does not support async functions: {name}")
         if name != getattr(f, "__name__", None):
             raise TypeError(
                 f"@tempd only supports module-level functions, not methods or nested ones: {name}"
