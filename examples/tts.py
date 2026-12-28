@@ -1,7 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["tempd", "irodori-tts", "soundfile", "pasimple"]
+# dependencies = [
+#     "tempd", "irodori-tts", "soundfile", "pasimple",
+#     "torch<2.16",  # dacvae needs torch.jit.script, which 2.16 removed
+# ]
 #
 # [tool.uv.sources]
 # irodori-tts = { git = "https://github.com/Aratako/Irodori-TTS" }
