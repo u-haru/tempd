@@ -25,8 +25,11 @@ if __name__ == "__main__":
 ```
 
 Put the main code under `if __name__ == "__main__":`, because the daemon imports the script
-and code outside the guard would run there too. Arguments and return values must be
-picklable.
+and code outside the guard would run there too. Arguments, return values and yielded values
+must be picklable.
+
+A function that uses `yield` streams its values: iterate over the call to get each one as soon
+as the daemon yields it. `async def` functions and async generators work too (see `Tempd`).
 
 The `tempd` command manages the daemons: `tempd list`, `tempd status script.py` and
 `tempd stop script.py` (or `--all`).
@@ -36,7 +39,7 @@ Environment variables:
 - `TEMPD_DISABLE=1`: run the functions in the calling process, without a daemon.
 - `TEMPD_IDLE`: seconds without calls before a daemon exits, overriding `idle`.
 - `TEMPD_DIR`: where sockets, keys and logs go (default `~/.cache/tempd`).
-- `TEMPD_INFLIGHT`: how many `submit` and `acall` calls run at once (default 64).
+- `TEMPD_INFLIGHT`: how many `submit`, `acall` and `async def` calls run at once (default 64).
 """
 
 from tempd.decorator import Batched, Tempd, stop, tempd

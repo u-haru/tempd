@@ -60,7 +60,25 @@ TEMPD_DISABLE=1 python example.py  # run without the daemon
 )
 ```
 
+## Generators
+
+A function that uses `yield` streams its values to the caller:
+
+```python
+@tempd
+def tokens(prompt: str) -> Iterator[str]:
+    for token in generate(prompt):
+        yield token
+
+for token in tokens("Why is the sky blue?"):
+    print(token, end="", flush=True)
+```
+
+The daemon does not wait for values to be read; unread ones are kept in the caller's memory. Inside a loop over an endless generator, do not call functions of the same script: they wait until the generator ends. Leaving the loop early stops the function at its next `yield`.
+
+`async def` functions and async generators work too: use `await` and `async for` as usual. The daemon still runs one call at a time, so `asyncio.gather` does not make them overlap.
+
 ## Notes
 
 - Put your main code inside `if __name__ == "__main__":`. The daemon imports your script, so code outside the guard would also run there.
-- Arguments and return values must be picklable.
+- Arguments, return values and yielded values must be picklable.

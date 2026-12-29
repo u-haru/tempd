@@ -28,6 +28,13 @@ class Started:
 
 
 @dataclass
+class Item:
+    """One value yielded by a generator function. Ok (its return value) or Err ends the stream."""
+
+    value: object
+
+
+@dataclass
 class Ok:
     value: object
 
