@@ -1448,3 +1448,249 @@ def test_error_after_the_caller_left_is_logged(env: Env) -> None:
     logs = "".join(p.read_text() for p in (env.root / "d").glob("*.log"))
     assert "items failed after its caller left" in logs
     assert "ValueError: cleanup failed" in logs
+
+
+def test_functions_run_in_the_main_thread(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        """
+        import asyncio, signal, sqlite3, threading
+        from tempd import tempd
+
+        db = sqlite3.connect(":memory:")  # 作ったスレッドでしか使えない
+
+        def on_main() -> bool:
+            return threading.current_thread() is threading.main_thread()
+
+        @tempd
+        def plain() -> bool:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            db.execute("select 1")
+            return on_main()
+
+        @tempd
+        def nested() -> bool:
+            async def f() -> bool:
+                return on_main()
+            return asyncio.run(f())
+
+        @tempd
+        def gen():
+            yield on_main()
+
+        @tempd(batch_size=4)
+        def batch(xs: list[int]) -> list[bool]:
+            return [on_main() for _ in xs]
+
+        @tempd
+        async def coro() -> bool:
+            return on_main()
+
+        @tempd
+        async def agen():
+            yield on_main()
+
+        async def main():
+            return [await coro(), *[x async for x in agen()]]
+
+        if __name__ == "__main__":
+            for _ in range(2):
+                print(plain(), nested(), *gen(), batch(1), *batch.map([1, 2]), *asyncio.run(main()))
+        """,
+    )
+    assert env.out(s).split() == ["True"] * 16
+
+
+def test_context_variables_do_not_leak_into_the_next_call(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        """
+        from contextvars import ContextVar
+        from tempd import tempd
+
+        user: ContextVar[str] = ContextVar("user")
+        user.set("loaded")
+
+        @tempd
+        def swap(name: str) -> str:
+            before = user.get()
+            user.set(name)
+            return before
+
+        if __name__ == "__main__":
+            print(swap("a"), swap("b"))
+        """,
+    )
+    assert env.out(s).split() == ["loaded", "loaded"]
+
+
+BACKGROUND = """
+    import asyncio, sys, time
+    from tempd import tempd
+
+    ticks = 0
+    tasks = []
+
+    async def tick():
+        global ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    async def leave():
+        await asyncio.sleep(0.1)
+        sys.exit(7)
+
+    @tempd
+    async def start(name: str) -> None:
+        tasks.append(asyncio.create_task(globals()[name]()))
+
+    @tempd
+    async def work() -> str:
+        tasks.append(asyncio.create_task(leave()))
+        await asyncio.sleep(0.5)
+        return "done"
+
+    @tempd
+    def count(delay: float) -> int:
+        before = ticks
+        time.sleep(delay)
+        return ticks if delay == 0 else ticks - before
+"""
+
+
+def test_background_tasks_run_between_calls(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        BACKGROUND
+        + """
+    def wait_past(n: int) -> int:
+        while (now := count(0)) <= n:
+            time.sleep(0.05)
+        return now
+
+    if __name__ == "__main__":
+        asyncio.run(start("tick"))
+        now = wait_past(0)
+        paused = count(0.3)  # 同期関数の間は止まる
+        wait_past(now + 5)
+        print(paused)
+    """,
+    )
+    assert env.out(s).strip() == "0"
+
+
+def test_sys_exit_in_a_background_task_does_not_end_the_running_call(env: Env) -> None:
+    s = env.script(
+        "a.py",
+        BACKGROUND
+        + """
+    if __name__ == "__main__":
+        print(asyncio.run(work()), count(0))
+    """,
+    )
+    assert env.out(s).split() == ["done", "0"]
+
+
+@pytest.mark.parametrize(
+    ("call", "on_main"),
+    [("b.back()", False), ("await b.back.acall()", True), ("await b.aback()", True)],
+)
+def test_circular_call_from_a_background_task(env: Env, call: str, on_main: bool) -> None:
+    env.script(
+        "b.py",
+        """
+        from tempd import tempd
+
+        @tempd
+        def back() -> bool:
+            import a
+            return a.leaf()
+
+        @tempd
+        async def aback() -> bool:
+            import a
+            return a.leaf()
+        """,
+    )
+    s = env.script(
+        "a.py",
+        f"""
+        import asyncio, threading, time
+        from pathlib import Path
+        import b
+        from tempd import tempd
+
+        OUT = Path(__file__).with_name("out.txt")
+        tasks = []
+
+        async def later():
+            await asyncio.sleep(0.3)  # start が終わってから呼ぶ
+            OUT.write_text(str({call}))
+
+        @tempd
+        async def start() -> None:
+            tasks.append(asyncio.create_task(later()))
+
+        @tempd
+        def leaf() -> bool:
+            return threading.current_thread() is threading.main_thread()
+
+        if __name__ == "__main__":
+            asyncio.run(start())
+            deadline = time.monotonic() + 20
+            while not OUT.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.1)
+            print(OUT.read_text())
+        """,
+    )
+    assert env.out(s).strip() == str(on_main)
+
+
+def test_daemon_does_not_exit_while_it_is_called_back(env: Env) -> None:
+    env.script(
+        "b.py",
+        """
+        from tempd import tempd
+
+        @tempd
+        def items():
+            import a
+            yield 1
+            yield a.leaf()
+        """,
+    )
+    s = env.script(
+        "a.py",
+        """
+        import asyncio, time
+        from pathlib import Path
+        import b
+        from tempd import tempd
+
+        OUT = Path(__file__).with_name("out.txt")
+        tasks = []
+
+        async def later():
+            for _ in b.items():
+                await asyncio.sleep(10)  # この間に leaf が呼び返される
+
+        @tempd(idle=1)
+        async def start() -> None:
+            tasks.append(asyncio.create_task(later()))
+
+        @tempd
+        def leaf() -> None:
+            time.sleep(2)  # idle より長い
+            OUT.write_text("done")
+
+        if __name__ == "__main__":
+            asyncio.run(start())
+            deadline = time.monotonic() + 10
+            while not OUT.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            print(OUT.exists())
+        """,
+    )
+    assert env.out(s).strip() == "True"

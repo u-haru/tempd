@@ -81,4 +81,6 @@ The daemon does not wait for values to be read; unread ones are kept in the call
 ## Notes
 
 - Put your main code inside `if __name__ == "__main__":`. The daemon imports your script, so code outside the guard would also run there.
+- Functions run in the daemon's main thread, the same thread that imported your script. The exception is a call that comes back to a script waiting for it (A calls B, which calls A).
+- Tasks that an `async def` function leaves running continue between calls, but pause while a normal function runs. Do not wait for them in a normal function; it would wait forever.
 - Arguments, return values and yielded values must be picklable.

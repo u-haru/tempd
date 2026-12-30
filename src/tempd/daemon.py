@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import importlib.util
 import logging
 import os
@@ -20,13 +21,16 @@ from multiprocessing.connection import Connection, Listener
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from types import ModuleType
-from typing import Literal, TextIO, cast
+from typing import Literal, TextIO, TypeVar, cast
 
+from tempd import decorator
 from tempd.config import DIR, IDLE_DEFAULT, IDLE_ENV, WIN, authkey, paths
 from tempd.decorator import REGISTRY, Spec, on_route
 from tempd.messages import Call, Err, Item, Ok, Stale, Started
 
 log = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 def _mtime(path: str) -> int | None:
@@ -316,18 +320,6 @@ async def _watch(
     return task
 
 
-def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """Keep loop running for the life of the daemon."""
-    asyncio.set_event_loop(loop)
-    while True:
-        try:
-            loop.run_forever()
-        except (SystemExit, KeyboardInterrupt):
-            # 関数の中の sys.exit() はループごと止めてしまうので、動かし直す
-            # （例外そのものは、呼んだ側にも返る）
-            log.warning("restarting the event loop after sys.exit() in an async function")
-
-
 def serve(script: str, tag: str, address: str, module_name: str | None = None) -> None:
     """Serve the @tempd functions of script.
 
@@ -397,8 +389,42 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
 
     lock = threading.Lock()  # 関数の実行は（バッチ込みで）常に1つずつ
     last_used = [time.monotonic()]
+    # 実行中の循環呼び出しの数。lock を取らずに動くので、idle で終了しないよう別に数える
+    called_back = 0
+    called_back_lock = threading.Lock()
     stopping = threading.Event()
     batchers: dict[str, _Batcher] = {}
+
+    # 関数はメインスレッドで動かす（signal や Blender など、メインスレッドでしか動かないものがあり、
+    # スクリプトの読み込みもメインスレッドなので、そこで作った sqlite3 の接続なども使える）。
+    # メインスレッドは普段このループを回していて、async の関数はその上で動く。
+    # 同期関数は、中で asyncio.run() を使えるよう、ループを一旦止めてから動かす。
+    # ループを呼び出しごとに作り直さないのは、関数が使い回す非同期クライアントなどが、
+    # 閉じたループに紐づいて使えなくなるため（循環呼び出しだけは別。run_here を参照）
+    decorator.daemon_script = script
+    loop = asyncio.new_event_loop()
+    todo: list[Callable[[], None]] = []
+
+    def on_main(f: Callable[[], T]) -> T:
+        """Run f in the main thread, outside the event loop, and return its result.
+
+        Hold lock while calling this.
+        """
+        fut: Future[T] = Future()
+
+        def run() -> None:
+            try:
+                # コピーの中で動かし、関数が変えた ContextVar を次の呼び出しに残さない
+                fut.set_result(contextvars.copy_context().run(f))
+            except BaseException as e:
+                fut.set_exception(e)
+
+        def wake() -> None:
+            todo.append(run)
+            loop.stop()
+
+        loop.call_soon_threadsafe(wake)
+        return fut.result()
 
     def shutdown(reason: str) -> None:
         log.info("exiting: %s", reason)
@@ -427,7 +453,8 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
             chain = [*(p for r in batch for p in r.chain), script]
             try:
                 with on_route(chain):
-                    outs = spec.run_batch([r.item for r in batch], batch[0].args, batch[0].kwargs)
+                    items, args, kwargs = [r.item for r in batch], batch[0].args, batch[0].kwargs
+                    outs = on_main(lambda: spec.run_batch(items, args, kwargs))
                 for r, o in zip(batch, outs, strict=True):
                     r.fut.set_result(Ok(o))
             except BaseException as e:
@@ -443,13 +470,6 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         if _spec.batched:
             batchers[_name] = _Batcher(_spec, run_batch_locked)
 
-    # async の関数はすべてこのループで動かす。呼び出しごとに作り直すと、関数が使い回す
-    # 非同期クライアントなどが、閉じたループに紐づいて使えなくなる
-    # （循環呼び出しだけは別。run_here を参照）
-    loop = asyncio.new_event_loop()
-    if any(s.coroutine or s.async_streaming for s in REGISTRY.values()):
-        threading.Thread(target=_run_loop, args=(loop,), daemon=True).start()
-
     def run_here(
         spec: Spec,
         msg: Call,
@@ -458,7 +478,10 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         gone: Callable[[], bool],
         circular: bool = False,
     ) -> Ok | Err:
-        """Run the call in this thread, with chain as the route for calls it makes."""
+        """Run the call, with chain as the route for calls it makes.
+
+        A normal function runs in this thread, an async one in loop unless circular.
+        """
 
         def run_async(coro: Coroutine[object, object, object], closing: threading.Event) -> object:
             watch = _watch(coro, gone, closing)
@@ -501,14 +524,22 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
         send() is called with each value of a generator function. An async function is
         cancelled once gone() is true.
         """
+        nonlocal called_back
         spec = REGISTRY[msg.name]
         args, kwargs = msg.args, msg.kwargs
 
         if script in msg.chain:
             # 自分が上流で結果待ち（A → B → A）。ロックやバッチを待つとデッドロックするので、
             # その場で実行する（同じプロセス内の再帰呼び出しと同じ）
-            started()
-            return run_here(spec, msg, msg.chain, send, gone, circular=True)
+            with called_back_lock:
+                called_back += 1
+            try:
+                started()
+                return run_here(spec, msg, msg.chain, send, gone, circular=True)
+            finally:
+                last_used[0] = time.monotonic()
+                with called_back_lock:
+                    called_back -= 1
 
         if spec.batched:
             if msg.items is None:  # 1件: 第1引数がバッチ対象、残りはグループ分けのキー
@@ -532,7 +563,10 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
                 return Stale(changed)
             started()
             try:
-                return run_here(spec, msg, (*msg.chain, script), send, gone)
+                chain = (*msg.chain, script)
+                if spec.coroutine or spec.async_streaming:
+                    return run_here(spec, msg, chain, send, gone)  # 本体は loop で動く
+                return on_main(lambda: run_here(spec, msg, chain, send, gone))
             finally:
                 last_used[0] = time.monotonic()
                 watcher.scan()  # 関数内で遅延 import されたものを拾う
@@ -605,17 +639,36 @@ def serve(script: str, tag: str, address: str, module_name: str | None = None) -
     until = f"exits after {idle:.0f}s without calls" if idle > 0 else "no idle timeout"
     log.info("started for %s (pid %d, %s)", os.path.basename(script), os.getpid(), until)
 
-    def idle_watch() -> None:
-        tick = min(5.0, idle / 4) if idle > 0 else 5.0
-        while True:
-            time.sleep(tick)
-            if idle > 0 and time.monotonic() - last_used[0] > idle and lock.acquire(blocking=False):
-                shutdown(f"idle {idle:.0f}s")
+    def exit_if_idle() -> None:
+        # メインスレッドのループで動くので、同期関数や、ループを止めているタスクの途中では終了しない
+        if lock.acquire(blocking=False):
+            with called_back_lock:  # 判定してから終了するまでに、循環呼び出しを始めさせない
+                if not called_back and time.monotonic() - last_used[0] > idle:
+                    shutdown(f"idle {idle:.0f}s")
+            lock.release()
+        loop.call_later(min(5.0, idle / 4), exit_if_idle)
 
-    threading.Thread(target=idle_watch, daemon=True).start()
+    def accept() -> None:
+        while True:
+            try:
+                conn = listener.accept()
+            except (AuthenticationError, OSError, EOFError):
+                continue
+            try:
+                threading.Thread(target=safe_handle, args=(conn,), daemon=True).start()
+            except RuntimeError as e:
+                # スレッドを作れない。受け付けられないまま残らないよう終了する
+                shutdown(str(e))
+
+    if idle > 0:
+        loop.call_soon(exit_if_idle)
+    threading.Thread(target=accept, daemon=True).start()
     while True:
         try:
-            conn = listener.accept()
-        except (AuthenticationError, OSError, EOFError):
-            continue
-        threading.Thread(target=safe_handle, args=(conn,), daemon=True).start()
+            loop.run_forever()
+        except (SystemExit, KeyboardInterrupt):
+            # 関数の中の sys.exit() はループごと止めてしまうので、動かし直す
+            # （例外そのものは、呼んだ側にも返る）
+            log.warning("restarting the event loop after sys.exit() in an async function")
+        while todo:
+            todo.pop()()  # 変数に入れると、引数や戻り値が次の呼び出しまで解放されない
