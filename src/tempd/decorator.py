@@ -54,9 +54,19 @@ def on_route(chain: Iterable[str]) -> Generator[None]:
                     del _route[p]
 
 
-def route() -> tuple[str, ...]:
+# このプロセスがデーモンなら、そのスクリプトのパス（daemon.serve が入れる）
+daemon_script: str | None = None
+
+
+def route(blocking: bool = False) -> tuple[str, ...]:
+    """The daemons a call made now goes through. blocking: this thread waits for the result."""
     with _route_lock:
-        return tuple(_route)
+        paths = set(_route)
+    if blocking and daemon_script and threading.current_thread() is threading.main_thread():
+        # 呼び出しが終わったあとに残ったタスクからでも、待つ間はデーモンのメインスレッドが止まる。
+        # そこから呼び返されたときに順番待ちにならないよう、自分も経路に入れる
+        paths.add(daemon_script)
+    return tuple(paths)
 
 
 def _spawn(
@@ -253,7 +263,7 @@ def _stream(
     module: str | None,
 ) -> Generator[object, object, object]:
     """Call a generator function in the daemon and yield its values as they arrive."""
-    msg = Call(name, args, kwargs, chain=route())
+    msg = Call(name, args, kwargs, chain=route(blocking=True))
     received: queue.SimpleQueue[Item | Ok | Err | BaseException | None] = queue.SimpleQueue()
     cancelled = _receive(script, msg, log, module, received.put)
 
@@ -468,7 +478,7 @@ class _Handle:
             return _astream(self._script, self._name, args, kwargs, self._log, self._module)
         if self._spec.coroutine:
             return self._await_call(self._script, args, kwargs)
-        msg = Call(self._name, args, kwargs, chain=route())
+        msg = Call(self._name, args, kwargs, chain=route(blocking=True))
         return _call(self._script, msg, self._log, self._module)
 
     async def _await_call(
@@ -490,7 +500,7 @@ class _Handle:
         self._require_plain("map")
         if self._script is None:
             return self._spec.local_map(items, *args, **kwargs)
-        msg = Call(self._name, args, kwargs, items=list(items), chain=route())
+        msg = Call(self._name, args, kwargs, items=list(items), chain=route(blocking=True))
         return _call(self._script, msg, self._log, self._module)
 
     def _submit(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> Future[object]:
@@ -539,11 +549,17 @@ class Tempd(_Handle, Generic[P, R]):
 
     Async calls run one at a time too: `asyncio.gather` does not make them overlap.
 
+    The function runs in the daemon's main thread, which also imported the script. Tasks that an
+    async function leaves running continue between calls, but pause while a normal function
+    runs, so a normal function that waits for one waits forever. In such a task, call functions
+    of other scripts with `await` (`acall` for normal functions): a call that blocks the main
+    thread can wait forever if the other script is calling back at the same time.
+
     If scripts call each other in a cycle (A calls B, which calls A), calls back into A do not
-    wait their turn. If B's function is a generator, they can run at the same time as the loop
-    reading it, or as an unrelated function of A once that loop was left early. Async
-    functions called back this way run in an event loop of their own, so they cannot use
-    clients, locks or other objects tied to the usual one.
+    wait their turn, and run in another thread. If B's function is a generator, they can run at
+    the same time as the loop reading it, or as an unrelated function of A once that loop was
+    left early. Async functions called back this way run in an event loop of their own, so they
+    cannot use clients, locks or other objects tied to the usual one.
 
     The daemon does not wait for values to be read. While an endless generator is being read,
     unread values pile up in memory, and calling a function of the same script waits forever.
